@@ -1,0 +1,253 @@
+use rune::{Cursor, El, ScrollSpec, col, el, row, text};
+
+use crate::i18n::strings;
+use crate::state::{AppState, RightPanelTab};
+use crate::theme::ForgeTheme;
+
+pub fn right_inspector(s: &AppState, t: &ForgeTheme) -> El {
+    let tr = strings(s.locale);
+
+    let tab_btn = |key: &'static str, label: &'static str, target: RightPanelTab| {
+        let active = s.right_panel == target;
+        el().key(key)
+            .role("tab")
+            .label(label)
+            .grow(1.0)
+            .h(26.0)
+            .center()
+            .radius(3.0)
+            .cursor(Cursor::Pointer)
+            .fill(if active { t.surface } else { rune::Color::TRANSPARENT })
+            .hover_fill(t.surface)
+            .child(
+                text(label)
+                    .font(t.ui(11.0, if active { 600.0 } else { 400.0 }))
+                    .color(if active { t.text } else { t.text_muted }),
+            )
+            .on_press(move |s: &mut AppState| s.right_panel = target)
+    };
+
+    let tab_bar = row()
+        .key("inspector-tabs")
+        .w_full()
+        .padding(4.0)
+        .gap(3.0)
+        .child(tab_btn("rtab-outline", tr.outline, RightPanelTab::Outline))
+        .child(tab_btn("rtab-props", tr.properties, RightPanelTab::Properties))
+        .child(tab_btn("rtab-links", tr.links, RightPanelTab::Links));
+
+    let body = match s.active_tab() {
+        None => col()
+            .padding(12.0)
+            .child(text(tr.no_open_note).font(t.ui(12.0, 400.0)).color(t.text_faint)),
+        Some(tab) => match s.right_panel {
+            RightPanelTab::Outline => outline_view(tab, tr.no_headings, t),
+            RightPanelTab::Properties => properties_view(tab, tr.no_properties, tr.tags_label, t),
+            RightPanelTab::Links => links_view(s, tab, tr, t),
+        },
+    };
+
+    col()
+        .key("right-inspector")
+        .w(240.0)
+        .h_full()
+        .fill(t.right_bg)
+        .child(tab_bar)
+        .child(el().w_full().h(1.0).fill(t.border))
+        .child(
+            col()
+                .key("inspector-scroll")
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .scroll(ScrollSpec::default())
+                .child(body),
+        )
+}
+
+fn outline_view(tab: &crate::state::TabState, empty_msg: &str, t: &ForgeTheme) -> El {
+    let mut list = col().w_full().padding(10.0).gap(4.0);
+    if tab.parsed.headings.is_empty() {
+        return list.child(text(empty_msg).font(t.ui(11.5, 400.0)).color(t.text_faint));
+    }
+    for (idx, h) in tab.parsed.headings.iter().enumerate() {
+        let indent = (h.level.saturating_sub(1) as f32) * 10.0;
+        let is_top = h.level == 1;
+        list = list.child(
+            row()
+                .key(format!("heading-{idx}"))
+                .w_full()
+                .px(6.0).py(4.0)
+                .gap(6.0)
+                .center_y()
+                .radius(3.0)
+                .fill(if is_top { t.surface } else { rune::Color::TRANSPARENT })
+                .child(el().w(indent))
+                .child(
+                    text(format!("H{}", h.level))
+                        .font(t.mono(9.5, 600.0))
+                        .color(if is_top { t.accent } else { t.text_faint }),
+                )
+                .child(
+                    text(h.text.clone())
+                        .font(t.ui(11.5, if is_top { 600.0 } else { 400.0 }))
+                        .color(if is_top { t.text } else { t.text_muted }),
+                ),
+        );
+    }
+    list
+}
+
+fn properties_view(
+    tab: &crate::state::TabState,
+    empty_msg: &str,
+    tags_label: &str,
+    t: &ForgeTheme,
+) -> El {
+    let mut list = col().w_full().padding(10.0).gap(8.0);
+    if let Some(obj) = tab.parsed.frontmatter.as_object() {
+        if obj.is_empty() {
+            list = list.child(text(empty_msg).font(t.ui(11.5, 400.0)).color(t.text_faint));
+        } else {
+            for (k, v) in obj {
+                let val_str = match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Array(arr) => arr
+                        .iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    other => other.to_string(),
+                };
+                list = list.child(
+                    col()
+                        .w_full()
+                        .padding(7.0)
+                        .gap(2.0)
+                        .radius(3.0)
+                        .fill(t.surface)
+                        .border(1.0, t.border)
+                        .child(text(k.clone()).font(t.mono(10.0, 600.0)).color(t.text_faint))
+                        .child(text(val_str).w_full().wrap().font(t.mono(11.0, 400.0)).color(t.text)),
+                );
+            }
+        }
+    } else {
+        list = list.child(text(empty_msg).font(t.ui(11.5, 400.0)).color(t.text_faint));
+    }
+
+    if !tab.parsed.tags.is_empty() {
+        let mut tag_wrap = row().w_full().gaps(5.0, 5.0).flex_wrap();
+        for tag in &tab.parsed.tags {
+            tag_wrap = tag_wrap.child(
+                el().px(6.0).py(2.0)
+                    .radius(3.0)
+                    .fill(t.tag_bg)
+                    .child(text(format!("#{tag}")).font(t.mono(10.5, 500.0)).color(t.tag_text)),
+            );
+        }
+        list = list
+            .child(el().h(4.0))
+            .child(text(tags_label).font(t.mono(10.0, 600.0)).color(t.text_faint))
+            .child(tag_wrap);
+    }
+
+    list
+}
+
+fn links_view(
+    s: &AppState,
+    tab: &crate::state::TabState,
+    tr: &crate::i18n::Strings,
+    t: &ForgeTheme,
+) -> El {
+    let mut list = col().w_full().padding(10.0).gap(6.0);
+
+    // Backlinks section
+    let backlinks = s.backlinks_for(&tab.id);
+    list = list.child(
+        text(format!("{} ({})", tr.backlinks, backlinks.len()))
+            .font(t.mono(10.0, 600.0))
+            .color(t.text_faint),
+    );
+    if backlinks.is_empty() {
+        list = list.child(
+            text(tr.no_backlinks)
+                .font(t.ui(11.5, 400.0))
+                .color(t.text_faint),
+        );
+    } else {
+        for (idx, bl) in backlinks.iter().enumerate() {
+            let src_id = bl.source_id.clone();
+            list = list.child(
+                col()
+                    .key(format!("backlink-{idx}"))
+                    .w_full()
+                    .padding(8.0)
+                    .gap(3.0)
+                    .radius(4.0)
+                    .fill(t.surface)
+                    .border(1.0, t.border)
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(t.surface_hover)
+                    .child(
+                        text(bl.source_title.clone())
+                            .font(t.ui(11.5, 600.0))
+                            .color(t.accent),
+                    )
+                    .child(
+                        text(bl.snippet.clone())
+                            .w_full()
+                            .wrap()
+                            .font(t.mono(10.5, 400.0))
+                            .color(t.text_muted),
+                    )
+                    .on_press(move |s: &mut AppState| {
+                        s.open_note(&src_id);
+                    }),
+            );
+        }
+    }
+
+    // Outgoing links section
+    list = list.child(el().h(6.0)).child(
+        text(format!("{} ({})", tr.outgoing_links, tab.parsed.wikilinks.len()))
+            .font(t.mono(10.0, 600.0))
+            .color(t.text_faint),
+    );
+    if tab.parsed.wikilinks.is_empty() {
+        list = list.child(
+            text(tr.no_links)
+                .font(t.ui(11.5, 400.0))
+                .color(t.text_faint),
+        );
+    } else {
+        for (idx, link) in tab.parsed.wikilinks.iter().enumerate() {
+            let target = link.target.clone();
+            let label = link.alias.as_deref().unwrap_or(&link.target);
+            list = list.child(
+                row()
+                    .key(format!("outlink-{idx}"))
+                    .w_full()
+                    .px(8.0).py(5.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(3.0)
+                    .fill(t.surface)
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(t.surface_hover)
+                    .child(
+                        text(if link.is_embed { "↗" } else { "→" })
+                            .font(t.mono(11.0, 600.0))
+                            .color(t.accent),
+                    )
+                    .child(text(label.to_string()).font(t.ui(11.5, 500.0)).color(t.text))
+                    .on_press(move |s: &mut AppState| {
+                        s.open_wikilink(&target);
+                    }),
+            );
+        }
+    }
+
+    list
+}
