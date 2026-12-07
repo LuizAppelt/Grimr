@@ -1,0 +1,50 @@
+{
+  "nodes": [
+    {
+      "id": "n-ui",
+      "type": "text",
+      "x": 0,
+      "y": 0,
+      "width": 260,
+      "height": 120,
+      "color": "4",
+      "text": "# grimr-app\nForge Mono GPU UI built with Rune"
+    },
+    {
+      "id": "n-core",
+      "type": "file",
+      "file": "projects/Grimr Architecture.md",
+      "x": 340,
+      "y": 0,
+      "width": 300,
+      "height": 140
+    },
+    {
+      "id": "n-plugins",
+      "type": "file",
+      "file": "specs/Plugins and API.md",
+      "x": 340,
+      "y": 200,
+      "width": 300,
+      "height": 120
+    }
+  ],
+  "edges": [
+    {
+      "id": "e-1",
+      "fromNode": "n-ui",
+      "fromSide": "right",
+      "toNode": "n-core",
+      "toSide": "left",
+      "label": "reads & saves"
+    },
+    {
+      "id": "e-2",
+      "fromNode": "n-ui",
+      "fromSide": "bottom",
+      "toNode": "n-plugins",
+      "toSide": "left",
+      "label": "renders PluginUiNode"
+    }
+  ]
+}
