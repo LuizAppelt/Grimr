@@ -24,13 +24,27 @@ pulldown-cmark = "0.13"
 notify = "8"
 notify-debouncer-mini = "0.7"
 tempfile = "3"
+rayon = "1"
+rusqlite = { version = "0.33", features = ["bundled"] }
 
 # Internal crates
 vault-core = { path = "crates/vault-core" }
+vault-index = { path = "crates/vault-index" }
 
 # Pinned anomalyco/rune (dev branch commit)
-rune = { git = "https://github.com/anomalyco/rune", rev = "620abe049824fe73d2c428a0ee9f53f847e3d992", features = ["native-file-dialog"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "620abe049824fe73d2c428a0ee9f53f847e3d992", features = ["markdown", "mermaid"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "620abe049824fe73d2c428a0ee9f53f847e3d992", default-features = false, features = [
+    "accessibility",
+    "embedded-fonts",
+    "jxl",
+    "metal-backend",
+    "native-file-dialog",
+    "png",
+    "svg",
+    "wayland-csd-frame",
+    "wayland-csd-title",
+    "x11",
+] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "620abe049824fe73d2c428a0ee9f53f847e3d992", default-features = false, features = ["syntax", "markdown", "mermaid"] }
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "620abe049824fe73d2c428a0ee9f53f847e3d992" }

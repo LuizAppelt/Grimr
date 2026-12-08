@@ -1,12 +1,12 @@
 use rune::{Color, Cursor, Cx, El, FileDialogOptions, Icon, Tx, col, el, icon, row, text};
 
 use crate::i18n::strings;
-use crate::state::{AppState, EditorMode, SaveStatus};
+use crate::state::{ActiveOverlay, AppState, EditorMode, SaveStatus};
 use crate::theme::{
-    ForgeTheme, ICON_FILES, ICON_INSPECTOR, ICON_MOON, ICON_OPEN_FOLDER, ICON_PLUS, ICON_SAVE,
-    ICON_SPLIT, ICON_SUN,
+    ForgeTheme, ICON_FILES, ICON_GRAPH, ICON_INSPECTOR, ICON_MOON, ICON_OPEN_FOLDER, ICON_PLUS,
+    ICON_SAVE, ICON_SEARCH, ICON_SPLIT, ICON_SUN,
 };
-use crate::views::{editor, file_tree, inspector};
+use crate::views::{editor, file_tree, graph, inspector, overlays};
 
 pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let t = ForgeTheme::build(s.dark);
@@ -25,7 +25,11 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             .child(el().w(1.0).h_full().fill(t.border));
     }
 
-    body = body.child(editor::center_workspace(s, &t));
+    body = body.child(if s.graph_view_open {
+        graph::graph_workspace(s, &t)
+    } else {
+        editor::center_workspace(s, &t)
+    });
 
     if s.right_sidebar_open {
         body = body
@@ -33,7 +37,7 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             .child(inspector::right_inspector(s, &t));
     }
 
-    col()
+    let mut root = col()
         .key("grimr-root")
         .w_full()
         .h_full()
@@ -42,7 +46,13 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .child(el().w_full().h(1.0).fill(t.border))
         .child(body)
         .child(el().w_full().h(1.0).fill(t.border))
-        .child(status_bar(s, &t))
+        .child(status_bar(s, &t));
+
+    if let Some(overlay) = overlays::render_overlay(s, &t) {
+        root = root.child(overlay);
+    }
+
+    root
 }
 
 fn top_tab_bar(s: &AppState, t: &ForgeTheme) -> El {
@@ -255,6 +265,13 @@ fn activity_rail(s: &AppState, t: &ForgeTheme) -> El {
                     |s, _| s.left_sidebar_open = !s.left_sidebar_open,
                 ))
                 .child(rail_btn(
+                    "rail-search",
+                    tr.search_tooltip,
+                    &ICON_SEARCH,
+                    s.overlay == ActiveOverlay::GlobalSearch,
+                    |s, _| s.open_global_search(),
+                ))
+                .child(rail_btn(
                     "rail-new-note",
                     tr.new_note,
                     &ICON_PLUS,
@@ -273,6 +290,13 @@ fn activity_rail(s: &AppState, t: &ForgeTheme) -> El {
                             EditorMode::Reading => EditorMode::Source,
                         };
                     },
+                ))
+                .child(rail_btn(
+                    "rail-graph",
+                    tr.graph_tooltip,
+                    &ICON_GRAPH,
+                    s.graph_view_open,
+                    |s, _| s.toggle_graph_view(),
                 ))
                 .child(rail_btn(
                     "rail-inspector",

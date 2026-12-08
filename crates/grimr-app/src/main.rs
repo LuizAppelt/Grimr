@@ -1,24 +1,49 @@
 #![forbid(unsafe_code)]
 
+mod graph;
 mod i18n;
 mod state;
 mod theme;
 mod views;
 
-use rune::{AppSpec, KeyEvent, Tx, Waker};
+use rune::{AppSpec, Key, KeyEvent, Tx, Waker};
 
 use crate::i18n::Locale;
-use crate::state::{AppState, EditorMode, RightPanelTab};
+use crate::state::{ActiveOverlay, AppState, EditorMode, RightPanelTab};
 
 fn setup(s: &mut AppState, waker: Waker) {
     s.install_waker(waker);
 }
 
-fn poll(s: &mut AppState, clock: f64, _tx: &mut Tx) -> bool {
-    s.poll(clock)
+fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
+    s.poll(clock, tx)
 }
 
 fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if ev.is_command('o') {
+        s.open_quick_switcher();
+        return true;
+    }
+    if ev.is_command('p') {
+        s.open_command_palette();
+        return true;
+    }
+    if ev.is_command('f') && ev.mods.shift {
+        s.open_global_search();
+        return true;
+    }
+    if ev.is_command('g') {
+        s.toggle_graph_view();
+        return true;
+    }
+    if ev.key == Key::Escape && s.graph_view_open && s.overlay == ActiveOverlay::None {
+        if s.graph.focus_mode {
+            s.toggle_graph_focus();
+        } else {
+            s.exit_graph_view();
+        }
+        return true;
+    }
     if ev.is_command('s') {
         s.save_active_now();
         return true;
@@ -83,6 +108,9 @@ fn main() {
             ("pt", scene_pt),
             ("reading", scene_reading),
             ("source", scene_source),
+            ("graph", |s| s.prepare_graph_scene(false, true)),
+            ("graph-light", |s| s.prepare_graph_scene(false, false)),
+            ("graph-focus", |s| s.prepare_graph_scene(true, true)),
         ],
         setup: Some(setup),
         poll: Some(poll),
@@ -99,10 +127,13 @@ fn main() {
 #[cfg(test)]
 mod ui_tests {
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
-    use rune::{Env, Runtime};
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+    use vault_core::NoteId;
 
     use super::*;
+    use crate::state::ActiveOverlay;
 
     fn sample_vault_state() -> AppState {
         let mut s = AppState::init_from_args();
@@ -110,6 +141,33 @@ mod ui_tests {
             .join("../../tests/fixtures/sample-vault");
         s.open_vault(&sample);
         s
+    }
+
+    fn cmd_mods(shift: bool) -> Mods {
+        Mods {
+            cmd: true,
+            shift,
+            ..Mods::default()
+        }
+    }
+
+    fn wait_until(rt: &mut Runtime<AppState>, mut pred: impl FnMut(&AppState) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            rt.frame(1.0 / 60.0);
+            if pred(&rt.state) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for async worker condition");
+    }
+
+    fn type_chars(rt: &mut Runtime<AppState>, text: &str) {
+        for ch in text.chars() {
+            rt.key(KeyEvent::from(Key::Text(ch.to_string())));
+        }
+        rt.frame(1.0 / 60.0);
     }
 
     fn click_key(rt: &mut Runtime<AppState>, key: &str) {
@@ -163,5 +221,232 @@ mod ui_tests {
         // Switch right inspector to Links tab
         click_key(&mut rt, "rtab-links");
         assert_eq!(rt.state.right_panel, RightPanelTab::Links);
+    }
+
+    #[test]
+    fn headless_overlays_and_off_thread_index() {
+        let mut rt = Runtime::new(
+            sample_vault_state(),
+            views::shell::view,
+            (1320.0, 820.0),
+            Env::new(true, 1.0),
+        );
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+
+        // Wait for off-thread vault-index worker to populate graph_snapshot & indexed_note_ids
+        wait_until(&mut rt, |s| !s.graph_snapshot.nodes.is_empty());
+        assert!(rt.state.indexed_note_ids.contains(&NoteId("Welcome.md".into())));
+
+        // 1. Quick Switcher via Ctrl+O
+        rt.key(KeyEvent {
+            key: Key::Command('o'),
+            mods: cmd_mods(false),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.overlay, ActiveOverlay::QuickSwitcher);
+        assert!(rt.find("overlay-quick-switcher").is_some());
+        assert!(rt.find("qs-input").is_some());
+
+        type_chars(&mut rt, "Welcome");
+        wait_until(&mut rt, |s| {
+            s.qs_results
+                .first()
+                .is_some_and(|it| it.id.as_str() == "Welcome.md")
+        });
+        assert!(rt.find("qs-item-0").is_some());
+
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.overlay, ActiveOverlay::None);
+        assert_eq!(rt.state.active_tab().unwrap().id.as_str(), "Welcome.md");
+
+        // 2. Command Palette via Ctrl+P -> toggle theme via keyboard
+        rt.key(KeyEvent {
+            key: Key::Command('p'),
+            mods: cmd_mods(false),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.overlay, ActiveOverlay::CommandPalette);
+        assert!(rt.find("overlay-command-palette").is_some());
+
+        type_chars(&mut rt, "Toggle Theme");
+        assert!(rt.find("cp-item-0").is_some());
+        assert!(rt.state.dark);
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.overlay, ActiveOverlay::None);
+        assert!(!rt.state.dark);
+
+        // 3. Global Search via Ctrl+Shift+F -> FTS5 snippet match + Escape dismiss
+        rt.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: cmd_mods(true),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.overlay, ActiveOverlay::GlobalSearch);
+        assert!(rt.find("overlay-global-search").is_some());
+
+        type_chars(&mut rt, "Mermaid");
+        wait_until(&mut rt, |s| !s.gs_results.is_empty());
+        assert!(rt.find("gs-item-0").is_some());
+        assert!(rt.state.gs_results.iter().any(|h| h.snippet.contains('«')));
+
+        rt.key(KeyEvent::from(Key::Escape));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.overlay, ActiveOverlay::None);
+
+        // 4. Activity rail search button opens Global Search & Up/Down navigates results
+        click_key(&mut rt, "rail-search");
+        assert_eq!(rt.state.overlay, ActiveOverlay::GlobalSearch);
+        type_chars(&mut rt, "Grimr");
+        wait_until(&mut rt, |s| s.gs_results.len() >= 2);
+        rt.key(KeyEvent::from(Key::Down));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.overlay_selected, 1);
+        rt.key(KeyEvent::from(Key::Up));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.overlay_selected, 0);
+        rt.key(KeyEvent::from(Key::Escape));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.overlay, ActiveOverlay::None);
+    }
+
+    #[test]
+    fn headless_wikilink_resolves_and_creates_missing_note() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("grimr-m3-wikilink-{uniq}"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("Alpha.md"),
+            "---\ntitle: Alpha\n---\n\nLink to [[Beta]] and [[sub/Missing Ghost|Ghost]].\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("Beta.md"), "# Beta\n\nTarget note.\n").unwrap();
+
+        let mut state = AppState::init_from_args();
+        state.open_vault(&root);
+
+        let mut rt = Runtime::new(state, views::shell::view, (1320.0, 820.0), Env::new(true, 1.0));
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        wait_until(&mut rt, |s| !s.graph_snapshot.nodes.is_empty());
+
+        // Existing wikilink opens Beta.md
+        assert!(rt.state.open_wikilink("Beta#Section|Alias"));
+        assert_eq!(rt.state.active_tab().unwrap().id.as_str(), "Beta.md");
+
+        // Unresolved wikilink creates sub/Missing Ghost.md with frontmatter and opens it
+        assert!(rt.state.open_wikilink("sub/Missing Ghost|Ghost"));
+        assert_eq!(
+            rt.state.active_tab().unwrap().id.as_str(),
+            "sub/Missing Ghost.md"
+        );
+        let created = std::fs::read_to_string(root.join("sub/Missing Ghost.md")).unwrap();
+        assert!(created.contains("title: Missing Ghost"));
+        assert!(rt
+            .state
+            .indexed_note_ids
+            .contains(&NoteId("sub/Missing Ghost.md".into())));
+
+        // Quick Switcher "Create note" row creates BrandNew.md when query has no exact match
+        rt.key(KeyEvent {
+            key: Key::Command('o'),
+            mods: cmd_mods(false),
+        });
+        rt.frame(1.0 / 60.0);
+        type_chars(&mut rt, "BrandNew");
+        wait_until(&mut rt, |s| s.qs_results.is_empty());
+        assert_eq!(
+            rt.state.quick_switcher_create_target().as_deref(),
+            Some("BrandNew")
+        );
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(1.0 / 60.0);
+        assert!(root.join("BrandNew.md").is_file());
+        assert_eq!(rt.state.active_tab().unwrap().id.as_str(), "BrandNew.md");
+
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn headless_graph_view_opens_filters_zooms_focuses_and_navigates() {
+        let mut rt = Runtime::new(
+            sample_vault_state(),
+            views::shell::view,
+            (1320.0, 820.0),
+            Env::new(true, 1.0),
+        );
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+
+        wait_until(&mut rt, |s| !s.graph_snapshot.nodes.is_empty());
+
+        // Open Graph View via Ctrl+G
+        rt.key(KeyEvent {
+            key: Key::Command('g'),
+            mods: cmd_mods(false),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.graph_view_open);
+        assert!(rt.find("graph-workspace").is_some());
+        assert!(rt.find("graph-canvas").is_some());
+        assert!(rt.find("graph-controls-left").is_some());
+        assert!(rt.find("graph-controls-right").is_some());
+
+        // Toggle Orphans & Ghosts via floating HUD buttons
+        let initial_visible = rt.state.graph.cached_filtered.visible_nodes.len();
+        click_key(&mut rt, "graph-toggle-orphans");
+        assert!(!rt.state.graph.show_orphans);
+        assert!(rt.state.graph.cached_filtered.visible_nodes.len() <= initial_visible);
+        click_key(&mut rt, "graph-toggle-orphans");
+        assert!(rt.state.graph.show_orphans);
+
+        click_key(&mut rt, "graph-toggle-ghosts");
+        assert!(!rt.state.graph.show_ghosts);
+        click_key(&mut rt, "graph-toggle-ghosts");
+        assert!(rt.state.graph.show_ghosts);
+
+        // Zoom in & recenter
+        click_key(&mut rt, "graph-zoom-in");
+        assert!(rt.state.graph.camera.zoom > 1.0);
+        click_key(&mut rt, "graph-recenter");
+        assert!((rt.state.graph.camera.zoom - 1.0).abs() < 1e-4);
+
+        // Toggle Focus Mode (Concept C): collapses sidebars & hides top-left controls
+        click_key(&mut rt, "graph-focus-toggle");
+        assert!(rt.state.graph.focus_mode);
+        assert!(!rt.state.left_sidebar_open);
+        assert!(!rt.state.right_sidebar_open);
+        assert!(rt.find("graph-controls-left").is_none());
+        assert!(rt.find("graph-focus-stats").is_some());
+
+        // Escape exits Focus Mode first, restoring sidebars
+        rt.key(KeyEvent::from(Key::Escape));
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.graph.focus_mode);
+        assert!(rt.state.graph_view_open);
+        assert!(rt.state.left_sidebar_open);
+        assert!(rt.state.right_sidebar_open);
+
+        // Clicking a node opens it and returns to editor
+        let idx = rt
+            .state
+            .graph
+            .sim
+            .nodes
+            .iter()
+            .position(|n| n.note_id.as_ref().is_some_and(|id| id.as_str() == "Welcome.md"))
+            .expect("Welcome.md should be in graph simulation");
+        assert!(rt.state.open_graph_node(idx));
+        assert!(!rt.state.graph_view_open);
+        assert_eq!(rt.state.active_tab().unwrap().id.as_str(), "Welcome.md");
     }
 }

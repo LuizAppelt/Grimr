@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 vault-core = { workspace = true }
+vault-index = { workspace = true }
 rune = { workspace = true }
 rune-kit = { workspace = true }
 serde = { workspace = true }

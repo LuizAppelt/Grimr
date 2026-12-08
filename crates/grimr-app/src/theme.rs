@@ -222,3 +222,33 @@ pub static ICON_CHEVRON_RIGHT: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M6.2 4.5L9.8 8L6.2 11.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+pub static ICON_SEARCH: Icon = Icon {
+    name: "grimr-search",
+    view: 16.0,
+    body: r#"<circle cx="7" cy="7" r="4.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10.2 10.2L13.5 13.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+};
+
+pub static ICON_GRAPH: Icon = Icon {
+    name: "grimr-graph",
+    view: 16.0,
+    body: r#"<path d="M4.2 5L11.5 3.8 M4.2 5L7.5 12 M11.5 3.8L12.5 11.2 M7.5 12L12.5 11.2" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><circle cx="4.2" cy="5" r="1.6" fill="currentColor"/><circle cx="11.5" cy="3.8" r="1.6" fill="currentColor"/><circle cx="7.5" cy="12" r="1.6" fill="currentColor"/><circle cx="12.5" cy="11.2" r="1.5" fill="currentColor"/>"#,
+};
+
+pub static ICON_RECENTER: Icon = Icon {
+    name: "grimr-recenter",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="3.6" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M8 1.8V4 M8 12V14.2 M1.8 8H4 M12 8H14.2" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"#,
+};
+
+pub static ICON_FOCUS: Icon = Icon {
+    name: "grimr-focus",
+    view: 16.0,
+    body: r#"<path d="M2.5 6V2.5H6 M10 2.5H13.5V6 M13.5 10V13.5H10 M6 13.5H2.5V10" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static ICON_EXIT_FOCUS: Icon = Icon {
+    name: "grimr-exit-focus",
+    view: 16.0,
+    body: r#"<path d="M6 2.5V6H2.5 M10 2.5V6H13.5 M13.5 10H10V13.5 M2.5 10H6V13.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};

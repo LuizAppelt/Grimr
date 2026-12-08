@@ -225,6 +225,15 @@ fn links_view(
         for (idx, link) in tab.parsed.wikilinks.iter().enumerate() {
             let target = link.target.clone();
             let label = link.alias.as_deref().unwrap_or(&link.target);
+            let is_resolved =
+                vault_index::resolve_wikilink(&link.target, &s.indexed_note_ids).is_some();
+            let prefix = if !is_resolved {
+                "+"
+            } else if link.is_embed {
+                "↗"
+            } else {
+                "→"
+            };
             list = list.child(
                 row()
                     .key(format!("outlink-{idx}"))
@@ -237,11 +246,15 @@ fn links_view(
                     .cursor(Cursor::Pointer)
                     .hover_fill(t.surface_hover)
                     .child(
-                        text(if link.is_embed { "↗" } else { "→" })
+                        text(prefix)
                             .font(t.mono(11.0, 600.0))
-                            .color(t.accent),
+                            .color(if is_resolved { t.accent } else { t.text_faint }),
                     )
-                    .child(text(label.to_string()).font(t.ui(11.5, 500.0)).color(t.text))
+                    .child(
+                        text(label.to_string())
+                            .font(t.ui(11.5, 500.0))
+                            .color(if is_resolved { t.text } else { t.text_muted }),
+                    )
                     .on_press(move |s: &mut AppState| {
                         s.open_wikilink(&target);
                     }),

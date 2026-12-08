@@ -133,6 +133,26 @@ fn source_pane(tab: &TabState, tab_idx: usize, t: &ForgeTheme, placeholder: &str
         .selection_color(t.accent.alpha(0.24))
         .on_edit(move |s: &mut AppState| &mut s.tabs[tab_idx].editor)
         .on_change(|s: &mut AppState, tx: &mut Tx| s.mark_active_dirty(tx))
+        .on_input_press(move |s: &mut AppState, p, _| {
+            if !p.mods().cmd {
+                return false;
+            }
+            let Some(offset) = p.glyph_offset() else {
+                return false;
+            };
+            let target = s.tabs.get(tab_idx).and_then(|t| {
+                t.parsed
+                    .wikilinks
+                    .iter()
+                    .find(|link| offset >= link.byte_range.0 && offset < link.byte_range.1)
+                    .map(|link| link.target.clone())
+            });
+            if let Some(target) = target {
+                s.open_wikilink(&target);
+                return true;
+            }
+            false
+        })
         .build(&t.kit)
         .key(format!("code-editor:{}", tab.id.as_str()))
         .grow(1.0)
