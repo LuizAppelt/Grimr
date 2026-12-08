@@ -1195,6 +1195,7 @@ dependencies = [
  "serde_json",
  "tracing",
  "vault-core",
+ "vault-index",
 ]
 
 [[package]]
