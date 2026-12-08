@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use rayon::prelude::*;
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use thiserror::Error;
 use vault_core::parser::fnv1a_64;
 use vault_core::{NoteId, ParsedNote, Vault, VaultError, VaultFsEvent, parse_note, split_frontmatter};
@@ -139,6 +139,7 @@ impl VaultIndex {
         let added_any = note_ids
             .iter()
             .any(|id| !existing.contains_key(id.as_str()));
+        let had_existing = !existing.is_empty();
         let note_set_changed = added_any || !removed_ids.is_empty();
 
         let outcomes: Vec<Result<RebuildOutcome, IndexError>> = note_ids
@@ -197,10 +198,11 @@ impl VaultIndex {
         }
 
         for prep in &to_upsert {
-            upsert_prepared_note(&tx, prep, &resolver)?;
+            let is_existing = existing.contains_key(prep.parsed.id.as_str());
+            upsert_prepared_note(&tx, prep, is_existing, &resolver)?;
         }
 
-        if note_set_changed {
+        if had_existing && note_set_changed {
             re_resolve_all_links(&tx, &resolver)?;
         }
 
@@ -270,6 +272,7 @@ impl VaultIndex {
             }
         }
 
+        let had_existing = !existing.is_empty();
         let note_set_changed = added_any || !to_delete.is_empty();
         let removed_notes = to_delete.len();
         let updated_notes = to_upsert.len();
@@ -288,18 +291,21 @@ impl VaultIndex {
         }
 
         // Ensure `notes` reflects the new note set before building `WikilinkResolver`.
+        let mut upserted_rows = Vec::with_capacity(to_upsert.len());
         for prep in &to_upsert {
-            upsert_note_header(&tx, prep)?;
+            let rowid = upsert_note_header(&tx, prep)?;
+            let is_existing = existing.contains_key(prep.parsed.id.as_str());
+            upserted_rows.push((prep, rowid, is_existing));
         }
 
         let all_note_ids = load_all_note_ids(&tx)?;
         let resolver = WikilinkResolver::new(&all_note_ids);
 
-        for prep in &to_upsert {
-            replace_note_details(&tx, prep, &resolver)?;
+        for (prep, rowid, is_existing) in upserted_rows {
+            replace_note_details(&tx, prep, rowid, is_existing, &resolver)?;
         }
 
-        if note_set_changed {
+        if had_existing && note_set_changed {
             re_resolve_all_links(&tx, &resolver)?;
         }
 
@@ -745,47 +751,62 @@ fn count_notes(conn: &Connection) -> Result<usize, IndexError> {
 }
 
 fn delete_note_rows(tx: &Transaction<'_>, id: &str) -> Result<(), IndexError> {
-    tx.prepare_cached("DELETE FROM notes WHERE id = ?1")?
-        .execute(params![id])?;
-    tx.prepare_cached("DELETE FROM notes_fts WHERE id = ?1")?
-        .execute(params![id])?;
+    let rowid: Option<i64> = tx
+        .prepare_cached("SELECT rowid FROM notes WHERE id = ?1")?
+        .query_row(params![id], |row| row.get(0))
+        .optional()?;
+    if let Some(rowid) = rowid {
+        tx.prepare_cached("DELETE FROM notes WHERE rowid = ?1")?
+            .execute(params![rowid])?;
+        tx.prepare_cached("DELETE FROM notes_fts WHERE rowid = ?1")?
+            .execute(params![rowid])?;
+    }
     Ok(())
 }
 
-fn upsert_note_header(tx: &Transaction<'_>, prep: &PreparedNote) -> Result<(), IndexError> {
-    tx.prepare_cached(
-        "INSERT INTO notes (id, title, content_hash, modified_ms, frontmatter_json)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(id) DO UPDATE SET
-             title = excluded.title,
-             content_hash = excluded.content_hash,
-             modified_ms = excluded.modified_ms,
-             frontmatter_json = excluded.frontmatter_json",
-    )?
-    .execute(params![
-        prep.parsed.id.as_str(),
-        &prep.parsed.title,
-        prep.parsed.content_hash as i64,
-        prep.parsed.modified_unix_ms,
-        &prep.frontmatter_json,
-    ])?;
-    Ok(())
+fn upsert_note_header(tx: &Transaction<'_>, prep: &PreparedNote) -> Result<i64, IndexError> {
+    let rowid: i64 = tx
+        .prepare_cached(
+            "INSERT INTO notes (id, title, content_hash, modified_ms, frontmatter_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                 title = excluded.title,
+                 content_hash = excluded.content_hash,
+                 modified_ms = excluded.modified_ms,
+                 frontmatter_json = excluded.frontmatter_json
+             RETURNING rowid",
+        )?
+        .query_row(
+            params![
+                prep.parsed.id.as_str(),
+                &prep.parsed.title,
+                prep.parsed.content_hash as i64,
+                prep.parsed.modified_unix_ms,
+                &prep.frontmatter_json,
+            ],
+            |row| row.get(0),
+        )?;
+    Ok(rowid)
 }
 
 fn replace_note_details(
     tx: &Transaction<'_>,
     prep: &PreparedNote,
+    note_rowid: i64,
+    is_existing: bool,
     resolver: &WikilinkResolver,
 ) -> Result<(), IndexError> {
     let id = prep.parsed.id.as_str();
-    tx.prepare_cached("DELETE FROM links WHERE source_id = ?1")?
-        .execute(params![id])?;
-    tx.prepare_cached("DELETE FROM tags WHERE note_id = ?1")?
-        .execute(params![id])?;
-    tx.prepare_cached("DELETE FROM tasks WHERE note_id = ?1")?
-        .execute(params![id])?;
-    tx.prepare_cached("DELETE FROM notes_fts WHERE id = ?1")?
-        .execute(params![id])?;
+    if is_existing {
+        tx.prepare_cached("DELETE FROM links WHERE source_id = ?1")?
+            .execute(params![id])?;
+        tx.prepare_cached("DELETE FROM tags WHERE note_id = ?1")?
+            .execute(params![id])?;
+        tx.prepare_cached("DELETE FROM tasks WHERE note_id = ?1")?
+            .execute(params![id])?;
+        tx.prepare_cached("DELETE FROM notes_fts WHERE rowid = ?1")?
+            .execute(params![note_rowid])?;
+    }
 
     {
         let mut stmt = tx.prepare_cached(
@@ -829,8 +850,16 @@ fn replace_note_details(
         }
     }
 
-    tx.prepare_cached("INSERT INTO notes_fts (id, title, body, tags) VALUES (?1, ?2, ?3, ?4)")?
-        .execute(params![id, &prep.parsed.title, &prep.body, &prep.tags_text])?;
+    tx.prepare_cached(
+        "INSERT INTO notes_fts (rowid, id, title, body, tags) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?
+    .execute(params![
+        note_rowid,
+        id,
+        &prep.parsed.title,
+        &prep.body,
+        &prep.tags_text
+    ])?;
 
     Ok(())
 }
@@ -838,10 +867,11 @@ fn replace_note_details(
 fn upsert_prepared_note(
     tx: &Transaction<'_>,
     prep: &PreparedNote,
+    is_existing: bool,
     resolver: &WikilinkResolver,
 ) -> Result<(), IndexError> {
-    upsert_note_header(tx, prep)?;
-    replace_note_details(tx, prep, resolver)
+    let rowid = upsert_note_header(tx, prep)?;
+    replace_note_details(tx, prep, rowid, is_existing, resolver)
 }
 
 fn re_resolve_all_links(
