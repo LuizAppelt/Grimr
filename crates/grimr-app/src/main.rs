@@ -6,10 +6,10 @@ mod state;
 mod theme;
 mod views;
 
-use rune::{AppSpec, KeyEvent, Tx, Waker};
+use rune::{AppSpec, Key, KeyEvent, Tx, Waker};
 
 use crate::i18n::Locale;
-use crate::state::{AppState, EditorMode, RightPanelTab};
+use crate::state::{ActiveOverlay, AppState, EditorMode, RightPanelTab};
 
 fn setup(s: &mut AppState, waker: Waker) {
     s.install_waker(waker);
@@ -34,6 +34,14 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
     if ev.is_command('g') {
         s.toggle_graph_view();
+        return true;
+    }
+    if ev.key == Key::Escape && s.graph_view_open && s.overlay == ActiveOverlay::None {
+        if s.graph.focus_mode {
+            s.toggle_graph_focus();
+        } else {
+            s.exit_graph_view();
+        }
         return true;
     }
     if ev.is_command('s') {
@@ -365,5 +373,80 @@ mod ui_tests {
 
         drop(rt);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn headless_graph_view_opens_filters_zooms_focuses_and_navigates() {
+        let mut rt = Runtime::new(
+            sample_vault_state(),
+            views::shell::view,
+            (1320.0, 820.0),
+            Env::new(true, 1.0),
+        );
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+
+        wait_until(&mut rt, |s| !s.graph_snapshot.nodes.is_empty());
+
+        // Open Graph View via Ctrl+G
+        rt.key(KeyEvent {
+            key: Key::Command('g'),
+            mods: cmd_mods(false),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.graph_view_open);
+        assert!(rt.find("graph-workspace").is_some());
+        assert!(rt.find("graph-canvas").is_some());
+        assert!(rt.find("graph-controls-left").is_some());
+        assert!(rt.find("graph-controls-right").is_some());
+
+        // Toggle Orphans & Ghosts via floating HUD buttons
+        let initial_visible = rt.state.graph.cached_filtered.visible_nodes.len();
+        click_key(&mut rt, "graph-toggle-orphans");
+        assert!(!rt.state.graph.show_orphans);
+        assert!(rt.state.graph.cached_filtered.visible_nodes.len() <= initial_visible);
+        click_key(&mut rt, "graph-toggle-orphans");
+        assert!(rt.state.graph.show_orphans);
+
+        click_key(&mut rt, "graph-toggle-ghosts");
+        assert!(!rt.state.graph.show_ghosts);
+        click_key(&mut rt, "graph-toggle-ghosts");
+        assert!(rt.state.graph.show_ghosts);
+
+        // Zoom in & recenter
+        click_key(&mut rt, "graph-zoom-in");
+        assert!(rt.state.graph.camera.zoom > 1.0);
+        click_key(&mut rt, "graph-recenter");
+        assert!((rt.state.graph.camera.zoom - 1.0).abs() < 1e-4);
+
+        // Toggle Focus Mode (Concept C): collapses sidebars & hides top-left controls
+        click_key(&mut rt, "graph-focus-toggle");
+        assert!(rt.state.graph.focus_mode);
+        assert!(!rt.state.left_sidebar_open);
+        assert!(!rt.state.right_sidebar_open);
+        assert!(rt.find("graph-controls-left").is_none());
+        assert!(rt.find("graph-focus-stats").is_some());
+
+        // Escape exits Focus Mode first, restoring sidebars
+        rt.key(KeyEvent::from(Key::Escape));
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.graph.focus_mode);
+        assert!(rt.state.graph_view_open);
+        assert!(rt.state.left_sidebar_open);
+        assert!(rt.state.right_sidebar_open);
+
+        // Clicking a node opens it and returns to editor
+        let idx = rt
+            .state
+            .graph
+            .sim
+            .nodes
+            .iter()
+            .position(|n| n.note_id.as_ref().is_some_and(|id| id.as_str() == "Welcome.md"))
+            .expect("Welcome.md should be in graph simulation");
+        assert!(rt.state.open_graph_node(idx));
+        assert!(!rt.state.graph_view_open);
+        assert_eq!(rt.state.active_tab().unwrap().id.as_str(), "Welcome.md");
     }
 }

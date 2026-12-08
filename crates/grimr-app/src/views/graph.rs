@@ -177,39 +177,45 @@ pub fn graph_workspace(s: &AppState, t: &ForgeTheme) -> El {
     .w_full()
     .h_full()
     .fill(bg_color)
-    .on_press(|s: &mut AppState| {
-        let local = s.graph.last_pointer_local;
-        s.graph.selected_node = s.graph.hit_test_node(local);
-    })
-    .on_drag(|s: &mut AppState, drag: &mut Drag, _tx| {
-        if matches!(s.graph.drag_mode, GraphDragMode::None) {
-            let start = s.graph.last_pointer_local;
-            if let Some(idx) = s.graph.hit_test_node(start) {
-                s.graph.selected_node = Some(idx);
-                s.graph.drag_mode = GraphDragMode::DragNode(idx);
-                s.graph.sim.pin_node(idx, true);
-                s.graph.sim.wake();
-            } else {
-                s.graph.drag_mode = GraphDragMode::PanCamera;
+        .on_layout(|s: &mut AppState, rect| {
+            s.graph.camera.viewport = [rect[2], rect[3]];
+        })
+        .on_press(|s: &mut AppState| {
+            let local = s.graph.last_pointer_local;
+            s.graph.selected_node = s.graph.hit_test_node(local);
+        })
+        .on_drag(|s: &mut AppState, drag: &mut Drag, _tx| {
+            if matches!(s.graph.drag_mode, GraphDragMode::None) {
+                let start = [drag.start_x, drag.start_y];
+                s.graph.last_pointer_local = start;
+                if let Some(idx) = s.graph.hit_test_node(start) {
+                    s.graph.selected_node = Some(idx);
+                    s.graph.drag_mode = GraphDragMode::DragNode(idx);
+                    s.graph.sim.pin_node(idx, true);
+                    s.graph.sim.wake();
+                } else {
+                    s.graph.drag_mode = GraphDragMode::PanCamera;
+                }
             }
-        }
-        match s.graph.drag_mode {
-            GraphDragMode::DragNode(idx) => {
-                let local = [
-                    s.graph.last_pointer_local[0] + drag.dx,
-                    s.graph.last_pointer_local[1] + drag.dy,
-                ];
-                s.graph.last_pointer_local = local;
-                let world = s.graph.camera.screen_to_world(local);
-                s.graph.sim.set_node_pos_and_wake(idx, world);
+            let cur = [drag.x, drag.y];
+            let step = [
+                cur[0] - s.graph.last_pointer_local[0],
+                cur[1] - s.graph.last_pointer_local[1],
+            ];
+            s.graph.last_pointer_local = cur;
+            match s.graph.drag_mode {
+                GraphDragMode::DragNode(idx) => {
+                    let world = s.graph.camera.screen_to_world(cur);
+                    s.graph.sim.set_node_pos_and_wake(idx, world);
+                }
+                GraphDragMode::PanCamera => {
+                    let z = s.graph.camera.zoom.max(0.01);
+                    s.graph.camera.pan[0] += step[0] / z;
+                    s.graph.camera.pan[1] += step[1] / z;
+                }
+                GraphDragMode::None => {}
             }
-            GraphDragMode::PanCamera => {
-                s.graph.camera.pan[0] += drag.dx;
-                s.graph.camera.pan[1] += drag.dy;
-            }
-            GraphDragMode::None => {}
-        }
-    })
+        })
     .on_drag_end(|s: &mut AppState, _outcome: DragOutcome, _tx| {
         if let GraphDragMode::DragNode(idx) = s.graph.drag_mode {
             s.graph.sim.pin_node(idx, false);
@@ -299,7 +305,12 @@ pub fn graph_workspace(s: &AppState, t: &ForgeTheme) -> El {
                     .label(tr.graph_filter_placeholder)
                     .width(None)
                     .on_edit(|s: &mut AppState| &mut s.graph.filter_query)
-                    .build(&t.kit),
+                    .on_change(|s: &mut AppState, _| {
+                        let snap = s.graph_snapshot.clone();
+                        s.graph.recompute_filtered(&snap);
+                    })
+                    .build(&t.kit)
+                    .key("graph-filter-input"),
             ),
         )
         .child(toggle_pill(
@@ -307,8 +318,8 @@ pub fn graph_workspace(s: &AppState, t: &ForgeTheme) -> El {
             tr.graph_orphans,
             s.graph.show_orphans,
             |s| {
-                s.graph.show_orphans = !s.graph.show_orphans;
-                s.graph.sim.wake();
+                let snap = s.graph_snapshot.clone();
+                s.graph.toggle_orphans(&snap);
             },
         ))
         .child(toggle_pill(
@@ -316,8 +327,8 @@ pub fn graph_workspace(s: &AppState, t: &ForgeTheme) -> El {
             tr.graph_ghosts,
             s.graph.show_ghosts,
             |s| {
-                s.graph.show_ghosts = !s.graph.show_ghosts;
-                s.graph.sim.wake();
+                let snap = s.graph_snapshot.clone();
+                s.graph.toggle_ghosts(&snap);
             },
         ))
         .child(
@@ -404,15 +415,44 @@ pub fn graph_workspace(s: &AppState, t: &ForgeTheme) -> El {
             |s| s.toggle_graph_focus(),
         ));
 
-    el().key("graph-workspace")
+    let mut root = el()
+        .key("graph-workspace")
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
         .h_full()
         .child(canvas)
-        .child(labels_layer)
-        .child(top_left)
-        .child(top_right)
+        .child(labels_layer);
+
+    if s.graph.focus_mode {
+        root = root
+            .child(
+                el().key("graph-focus-exit")
+                    .pin(None, Some(14.0), Some(14.0), None)
+                    .child(icon_btn(
+                        "graph-focus-toggle",
+                        tr.graph_exit_focus,
+                        &ICON_EXIT_FOCUS,
+                        |s| s.toggle_graph_focus(),
+                    )),
+            )
+            .child(
+                el().key("graph-focus-stats")
+                    .pin(None, None, Some(16.0), Some(14.0))
+                    .child(
+                        text(format!(
+                            "{} {} · {} {}",
+                            visible_nodes_count, tr.notes_count, visible_edges_count, tr.graph_links
+                        ))
+                        .font(t.mono(10.5, 500.0))
+                        .color(t.text_faint),
+                    ),
+            );
+    } else {
+        root = root.child(top_left).child(top_right);
+    }
+
+    root
 }
 
 fn circle_path(center: [f32; 2], radius: f32, segments: usize) -> Path {
