@@ -67,8 +67,19 @@ pub fn graph_workspace(s: &AppState, t: &ForgeTheme) -> El {
                         .tags
                         .iter()
                         .any(|tg| tg.to_ascii_lowercase().contains(tag_q))
+            } else if let Some(path_q) = query.strip_prefix("path:") {
+                let pq = path_q.trim();
+                !pq.is_empty()
+                    && node
+                        .note_id
+                        .as_ref()
+                        .is_some_and(|id| id.as_str().to_ascii_lowercase().contains(pq))
             } else {
                 node.label.to_ascii_lowercase().contains(&query)
+                    || node
+                        .note_id
+                        .as_ref()
+                        .is_some_and(|id| id.as_str().to_ascii_lowercase().contains(&query))
                     || node
                         .tags
                         .iter()
