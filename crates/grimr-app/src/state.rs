@@ -1,7 +1,9 @@
 //! Central reactive application state and off-UI-thread atomic save, index, and watcher orchestration.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,6 +30,7 @@ use crate::session::{
 };
 use crate::theme::ForgeTheme;
 use crate::views::canvas::CanvasViewState;
+use crate::views::file_tree::{FileTreeCache, FlatTreeRow};
 
 pub const AUTOSAVE_DEBOUNCE_SECS: f64 = 0.30;
 const OVERLAY_RESULT_LIMIT: usize = 30;
@@ -288,6 +291,8 @@ pub struct AppState {
     pub vault: Option<Vault>,
     pub vault_name: String,
     pub tree: Vec<VaultTreeNode>,
+    tree_version: u64,
+    tree_cache: RefCell<FileTreeCache>,
     pub total_notes: usize,
     pub indexed_note_ids: Vec<NoteId>,
     pub graph_snapshot: GraphSnapshot,
@@ -387,6 +392,8 @@ impl AppState {
             vault: None,
             vault_name: String::new(),
             tree: Vec::new(),
+            tree_version: 0,
+            tree_cache: RefCell::new(FileTreeCache::default()),
             total_notes: 0,
             indexed_note_ids: Vec::new(),
             graph_snapshot: GraphSnapshot::default(),
@@ -453,13 +460,14 @@ impl AppState {
             .unwrap_or_else(|| path.display().to_string());
 
         self.vault_name = name;
-        self.tree = vault.scan_tree().unwrap_or_default();
+        self.set_tree(vault.scan_tree().unwrap_or_default());
         self.indexed_note_ids.clear();
         collect_md_from_tree(&self.tree, &mut self.indexed_note_ids);
         self.total_notes = self.indexed_note_ids.len();
         self.tabs.clear();
         self.active_tab = 0;
         self.collapsed_folders.clear();
+        self.invalidate_tree_cache();
         self.save_status = SaveStatus::Saved;
         self.backlinks_cache.clear();
         self.graph_snapshot = GraphSnapshot::default();
@@ -512,6 +520,7 @@ impl AppState {
                 self.right_sidebar_width = sess.right_sidebar_width;
                 self.split_ratio = sess.split_ratio;
                 self.collapsed_folders = sess.collapsed_folders.into_iter().collect();
+                self.invalidate_tree_cache();
 
                 for tab_id in sess.open_tabs {
                     let _ = self.open_note_internal(&NoteId(tab_id), false);
@@ -714,7 +723,7 @@ impl AppState {
                     if let Some(vault) = self.vault.clone() {
                         let id = NoteId(note_id);
                         if vault.write_note_atomic(&id, &content).is_ok() {
-                            self.tree = vault.scan_tree().unwrap_or_default();
+                            self.set_tree(vault.scan_tree().unwrap_or_default());
                             self.indexed_note_ids.clear();
                             collect_md_from_tree(&self.tree, &mut self.indexed_note_ids);
                             self.total_notes = self.indexed_note_ids.len();
@@ -846,7 +855,7 @@ impl AppState {
                     self.indexed_note_ids.sort_by(|a, b| a.0.cmp(&b.0));
                 }
                 self.total_notes = self.indexed_note_ids.len();
-                self.tree = vault.scan_tree().unwrap_or_default();
+                self.set_tree(vault.scan_tree().unwrap_or_default());
                 let opened = self.open_note(&id);
                 let _ = self.index_tx.send(IndexCmd::NoteSaved {
                     id: id.clone(),
@@ -892,7 +901,7 @@ impl AppState {
                 self.indexed_note_ids.push(id.clone());
                 self.indexed_note_ids.sort_by(|a, b| a.0.cmp(&b.0));
             }
-            self.tree = vault.scan_tree().unwrap_or_default();
+            self.set_tree(vault.scan_tree().unwrap_or_default());
             self.total_notes = self.indexed_note_ids.len();
             self.open_note(&id);
             let _ = self.index_tx.send(IndexCmd::NoteSaved {
@@ -902,10 +911,30 @@ impl AppState {
         }
     }
 
+    pub fn set_tree(&mut self, tree: Vec<VaultTreeNode>) {
+        self.tree = tree;
+        self.invalidate_tree_cache();
+    }
+
+    pub fn invalidate_tree_cache(&mut self) {
+        self.tree_version = self.tree_version.wrapping_add(1);
+    }
+
+    pub fn flat_tree_rows(&self) -> (Rc<Vec<FlatTreeRow>>, u64) {
+        let filter = self.filter_query.text.trim().to_ascii_lowercase();
+        self.tree_cache.borrow_mut().get(
+            &self.tree,
+            self.tree_version,
+            &filter,
+            &self.collapsed_folders,
+        )
+    }
+
     pub fn toggle_folder(&mut self, rel_path: &str) {
         if !self.collapsed_folders.remove(rel_path) {
             self.collapsed_folders.insert(rel_path.to_string());
         }
+        self.invalidate_tree_cache();
         self.persist_session_now();
     }
 
@@ -1146,7 +1175,7 @@ impl AppState {
                         }
                     }
                 }
-                self.tree = vault.scan_tree().unwrap_or_default();
+                self.set_tree(vault.scan_tree().unwrap_or_default());
                 self.indexed_note_ids.clear();
                 collect_md_from_tree(&self.tree, &mut self.indexed_note_ids);
                 self.total_notes = self.indexed_note_ids.len();
@@ -1179,7 +1208,7 @@ impl AppState {
         }
         match vault.create_folder(&rel) {
             Ok(created) => {
-                self.tree = vault.scan_tree().unwrap_or_default();
+                self.set_tree(vault.scan_tree().unwrap_or_default());
                 self.close_overlay();
                 self.save_status = SaveStatus::Info(format!("Created folder {created}"));
             }
@@ -1207,7 +1236,7 @@ impl AppState {
                 } else if self.active_tab >= self.tabs.len() {
                     self.active_tab = self.tabs.len() - 1;
                 }
-                self.tree = vault.scan_tree().unwrap_or_default();
+                self.set_tree(vault.scan_tree().unwrap_or_default());
                 self.indexed_note_ids.clear();
                 collect_md_from_tree(&self.tree, &mut self.indexed_note_ids);
                 self.total_notes = self.indexed_note_ids.len();
@@ -1759,7 +1788,7 @@ impl AppState {
                 self.total_notes = total_notes;
                 self.indexed_note_ids = note_ids;
                 if let Some(t) = tree {
-                    self.tree = t;
+                    self.set_tree(t);
                 }
                 self.graph_snapshot = snapshot;
                 self.graph.sync_snapshot(&self.graph_snapshot);
@@ -1794,7 +1823,7 @@ impl AppState {
                 self.total_notes = total_notes;
                 self.indexed_note_ids = note_ids;
                 if let Some(t) = tree {
-                    self.tree = t;
+                    self.set_tree(t);
                 }
                 self.graph_snapshot = snapshot;
                 self.graph.sync_snapshot(&self.graph_snapshot);
