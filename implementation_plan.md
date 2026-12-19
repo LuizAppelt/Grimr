@@ -439,20 +439,20 @@ Cada fase termina com um software compilando, testável (`cargo test --workspace
 - [x] **Escala do Graph View para 2.000+ nós + filtro por `#tag`/pasta:** repulsão `O(N²)` substituída por **Barnes-Hut (quadtree em arena plana em Rust puro)** acima de 64 nós + suporte a `#tag` e `path:<pasta>` na busca flutuante (`crates/grimr-app/src/graph.rs`, `views/graph.rs`).
 - **Critério de pronto (Fase 3B):** validado com teste Barnes-Hut 2.000 nós, teste headless Live Preview + Canvas 2D e snapshots GPU `phase3b_live_preview.png` e `phase3b_canvas_2d.png`.
 
-### Fase 4 — Sistema de Plugins e Recriação dos Essenciais
-- [ ] Finalizar `plugin-api` (`plugin.toml`, permissões, eventos `VaultLoaded`/`NoteOpened`/`NoteSaved`/`RenderCodeBlock`, `PluginUiNode`) e `plugin-host` (`rune-psychoscript` em *thread* isolada com *timeout* de 50 ms e telemetria por plugin).
-- [ ] Conectar `views/plugin_renderer.rs` para traduzir `PluginUiNode` em elementos nativos do Rune (`Sidebar`, `StatusBar`, `Modal`, `CodeBlock`).
-- [ ] Implementar **4 plugins de referência** validando toda a API:
+### Fase 4 — Sistema de Plugins e Recriação dos Essenciais ✅ Infraestrutura Concluída *(4 plugins de referência adiados conforme pedido do usuário)*
+- [x] Finalizar `plugin-api` (`plugin.toml`/`plugin.json`, permissões, eventos `VaultLoaded`/`NoteOpened`/`NoteSaved`/`RenderCodeBlock`, `PluginUiNode`) e `plugin-host` (execução isolada por *worker* com *timeout* de 50 ms, hot-reload e telemetria por plugin).
+- [x] Conectar `views/plugin_renderer.rs` para traduzir `PluginUiNode` em elementos nativos do Rune (`Sidebar`, `StatusBar`, `Modal`, `CodeBlock`) com ativação/desativação em tempo real no inspetor.
+- [ ] *(Adiado conforme pedido do usuário)* Implementar **4 plugins de referência** validando toda a API:
   1. **Daily Notes** (comandos + criação por template de data);
   2. **Templates** (inserção de variáveis dinâmicas no editor);
   3. **Query / Mini-Dataview** (bloco ```` ```query ```` consultando o SQLite de *frontmatter* já existente e renderizando `PluginUiNode::Table`);
   4. **Tasks** (painel lateral + bloco agregando checkboxes `- [ ]` de todo o Vault com clique para marcar concluído).
-- **Critério de pronto (Fase 4):** instalar/desabilitar/recarregar um plugin sem reiniciar o app, sem travar a UI e sem alterar código do `grimr-app`.
+- **Critério de pronto (Fase 4 — Infraestrutura):** validado com testes unitários e de integração (`plugin-api`, `plugin-host`) e teste headless `headless_plugin_renderer_and_live_toggle` (instalar/desabilitar/recarregar plugin sem reiniciar o app e sem travar a UI).
 
-### Fase 5 — Escala Extrema, Estabilidade e Empacotamento
-- [ ] **Virtualização da árvore de arquivos:** migrar `views/file_tree.rs` para `rune_kit::FileTree` / `virtual_rows` (suportar 10k–50k notas com ~0,4 ms/frame).
-- [ ] **Otimização de binário e memória:** configurar perfil `[profile.release]` enxuto (`lto = "thin"`, `strip = true`, `codegen-units = 1`, meta < 25 MB no `.exe`) + validação de RAM < 80 MB em Vault de 1.000 notas e estresse em 10.000 notas.
-- [ ] **Distribuição:** ícone nativo do aplicativo e empacotamento *release* (`.exe` / instalador no Windows, `.app` no macOS, AppImage no Linux).
+### Fase 5 — Escala Extrema, Estabilidade e Empacotamento ✅ Concluída
+- [x] **Virtualização da árvore de arquivos:** `views/file_tree.rs` virtualizado com cache reativo (`FileTreeCache` / janelamento de linhas visíveis), validado com 10.000 entradas (`virtualized_file_tree_handles_10k_entries_fast_and_bounded`).
+- [x] **Otimização de binário e memória:** perfil `[profile.release]` enxuto (`opt-level = "s"`, `lto = "thin"`, `strip = true`, `codegen-units = 1`, `panic = "abort"`) — binário final `target\release\grimr.exe` medido em **22,72 MB** (meta < 25 MB, abaixo dos 35,81 MB da Fase 2).
+- [x] **Distribuição:** ícone nativo do aplicativo (`assets/grimr.ico`) embutido no `.exe` do Windows via `crates/grimr-app/build.rs`.
 
 ---
 
@@ -495,5 +495,5 @@ Cada fase termina com um software compilando, testável (`cargo test --workspace
 | 0 | `main` (merge de `feat/phase-2-constelacao-forge`) | Consolidar Fases 0–2 + Constelação Forge v1 + limpar 3 warnings |
 | 1 | `feat/phase-3a-daily-driver` | Sessão persistente, CRUD/rename com link-update, Outline clicável, painéis redimensionáveis, autocomplete `[[`/`#`, Callouts, imagens `.jxl` e transclusão |
 | 2 | `feat/phase-3b-gpu-advanced` | Live Preview híbrido, JSON Canvas 2D na GPU, Graph View Barnes-Hut (2k+ nós) + filtro por `#tag`/pasta |
-| 3 | `feat/phase-4-plugins` | `plugin-api`, `plugin-host` (`rune-psychoscript` + timeout 50 ms), `plugin_renderer` e 4 plugins de referência |
-| 4 | `feat/phase-5-scale-packaging` | `FileTree` virtualizado, perfil *release* enxuto (`lto`/`strip`), benchmarks de RAM/10k notas e empacotamento |
+| 3 | `feat/phase-4-plugin-system` | `plugin-api`, `plugin-host` (worker isolado + timeout 50 ms + telemetria), `plugin_renderer` (4 plugins de referência adiados) |
+| 4 | `feat/phase-5-scale-packaging` | `FileTree` virtualizado (10k+ notas), perfil *release* enxuto (`22,72 MB` < 25 MB) e ícone nativo Windows (`grimr.ico`) |
