@@ -5,13 +5,15 @@ use rune::{
     Color, Cursor, Drag, DragOutcome, El, Key, ScrollSpec, Tx, col, el, row, text,
 };
 use rune_kit::{CodeEditor, Markdown};
-use vault_core::{CanvasDocument, CanvasNode, NoteId};
+use vault_core::NoteId;
 
 use crate::i18n::strings;
+use crate::live_preview::live_preview_spans;
 use crate::state::{
     AppState, EditorMode, TabState, editor_extra_spans, prepare_preview_markdown_with_vault,
 };
 use crate::theme::ForgeTheme;
+use crate::views::canvas::canvas_2d_workspace;
 
 pub fn center_workspace(s: &AppState, t: &ForgeTheme) -> El {
     let tr = strings(s.locale);
@@ -96,7 +98,14 @@ pub fn center_workspace(s: &AppState, t: &ForgeTheme) -> El {
         );
 
     let panes = match s.editor_mode {
-        EditorMode::Source => source_pane(s, tab, s.active_tab, 1.0, t, tr.editor_placeholder),
+        EditorMode::Source => source_pane(s, tab, s.active_tab, 1.0, false, t, tr.editor_placeholder),
+        EditorMode::LivePreview => {
+            if tab.is_canvas {
+                canvas_2d_workspace(tab.canvas.as_ref(), s, 1.0, t)
+            } else {
+                source_pane(s, tab, s.active_tab, 1.0, true, t, tr.editor_placeholder)
+            }
+        }
         EditorMode::Reading => preview_pane(tab, s, 1.0, t),
         EditorMode::Split => {
             let split_handle = el()
@@ -124,6 +133,7 @@ pub fn center_workspace(s: &AppState, t: &ForgeTheme) -> El {
                     tab,
                     s.active_tab,
                     s.split_ratio,
+                    false,
                     t,
                     tr.editor_placeholder,
                 ))
@@ -148,25 +158,34 @@ fn source_pane(
     tab: &TabState,
     tab_idx: usize,
     grow_weight: f32,
+    live_preview: bool,
     t: &ForgeTheme,
     placeholder: &str,
 ) -> El {
     let lang = if tab.is_canvas { "json" } else { "markdown" };
-    let extra = editor_extra_spans(&tab.parsed, &tab.editor.text, t);
+    let extra = if live_preview && !tab.is_canvas {
+        live_preview_spans(&tab.editor.text, tab.editor.focus, t)
+    } else {
+        editor_extra_spans(&tab.parsed, &tab.editor.text, t)
+    };
     let completion = s.active_completion();
     let tr = strings(s.locale);
 
     let editor = CodeEditor::new(&tab.editor)
         .language(lang)
-        .line_numbers(true)
+        .line_numbers(!live_preview)
         .highlight_active_line(true)
-        .highlight_matching_brackets(true)
+        .highlight_matching_brackets(!live_preview)
         .wrap(true)
         .plain()
         .scroll_bar(true)
         .placeholder(placeholder)
         .label(tab.id.as_str())
-        .style(t.mono(12.5, 400.0))
+        .style(if live_preview {
+            t.ui(14.0, 400.0)
+        } else {
+            t.mono(12.5, 400.0)
+        })
         .spans(extra)
         .caret_color(t.accent)
         .selection_color(t.accent.alpha(0.24))
@@ -272,7 +291,7 @@ fn preview_pane(tab: &TabState, s: &AppState, grow_weight: f32, t: &ForgeTheme) 
     let tr = strings(s.locale);
 
     if tab.is_canvas {
-        return canvas_preview_pane(tab.canvas.as_ref(), grow_weight, tr, t);
+        return canvas_2d_workspace(tab.canvas.as_ref(), s, grow_weight, t);
     }
 
     let rendered_md = prepare_preview_markdown_with_vault(
@@ -456,102 +475,4 @@ fn preview_pane(tab: &TabState, s: &AppState, grow_weight: f32, t: &ForgeTheme) 
             .scroll(ScrollSpec::default())
             .child(content),
     )
-}
-
-fn canvas_preview_pane(
-    doc: Option<&CanvasDocument>,
-    grow_weight: f32,
-    tr: &crate::i18n::Strings,
-    t: &ForgeTheme,
-) -> El {
-    let mut body = col()
-        .w_full()
-        .padding(20.0)
-        .gap(10.0)
-        .child(
-            text(tr.canvas_preview_title)
-                .font(t.mono(14.0, 700.0))
-                .color(t.accent),
-        );
-
-    if let Some(canvas) = doc {
-        body = body.child(
-            text(format!(
-                "{} {} · {} {}",
-                canvas.nodes.len(),
-                tr.canvas_nodes,
-                canvas.edges.len(),
-                tr.canvas_edges
-            ))
-            .font(t.mono(11.0, 500.0))
-            .color(t.text_muted),
-        );
-
-        for node in &canvas.nodes {
-            let card = match node {
-                CanvasNode::Text { id, text: body_txt, .. } => col()
-                    .key(format!("canvas-node:{id}"))
-                    .w_full()
-                    .padding(10.0)
-                    .gap(4.0)
-                    .radius(4.0)
-                    .fill(t.surface)
-                    .border(1.0, t.border)
-                    .child(text(format!("TEXT · {id}")).font(t.mono(10.0, 600.0)).color(t.accent))
-                    .child(text(body_txt.clone()).font(t.ui(12.0, 400.0)).color(t.text)),
-                CanvasNode::File { id, file, .. } => {
-                    let target = file.clone();
-                    col()
-                        .key(format!("canvas-node:{id}"))
-                        .w_full()
-                        .padding(10.0)
-                        .gap(4.0)
-                        .radius(4.0)
-                        .fill(t.surface)
-                        .border(1.0, t.border)
-                        .cursor(Cursor::Pointer)
-                        .hover_fill(t.surface_hover)
-                        .child(text(format!("FILE · {id}")).font(t.mono(10.0, 600.0)).color(t.tag_text))
-                        .child(text(file.clone()).font(t.mono(12.0, 500.0)).color(t.text))
-                        .on_press(move |s: &mut AppState| {
-                            s.open_wikilink(&target);
-                        })
-                }
-                CanvasNode::Link { id, url, .. } => col()
-                    .key(format!("canvas-node:{id}"))
-                    .w_full()
-                    .padding(10.0)
-                    .gap(4.0)
-                    .radius(4.0)
-                    .fill(t.surface)
-                    .border(1.0, t.border)
-                    .child(text(format!("LINK · {id}")).font(t.mono(10.0, 600.0)).color(t.accent))
-                    .child(text(url.clone()).font(t.mono(11.5, 400.0)).color(t.text_muted)),
-                CanvasNode::Group { id, label, .. } => col()
-                    .key(format!("canvas-node:{id}"))
-                    .w_full()
-                    .padding(10.0)
-                    .gap(4.0)
-                    .radius(4.0)
-                    .fill(t.surface)
-                    .border(1.0, t.border)
-                    .child(
-                        text(format!("GROUP · {}", label.as_deref().unwrap_or(id)))
-                            .font(t.mono(11.0, 600.0))
-                            .color(t.text_muted),
-                    ),
-            };
-            body = body.child(card);
-        }
-    }
-
-    col()
-        .key("canvas-preview-pane")
-        .grow(grow_weight)
-        .min_w(0.0)
-        .min_h(0.0)
-        .h_full()
-        .fill(t.preview_bg)
-        .scroll(ScrollSpec::default())
-        .child(body)
 }

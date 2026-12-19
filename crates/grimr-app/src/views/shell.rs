@@ -195,6 +195,7 @@ fn top_tab_bar(s: &AppState, t: &ForgeTheme) -> El {
         .fill(t.surface)
         .border(1.0, t.border)
         .child(mode_btn("mode-source", tr.mode_source, EditorMode::Source))
+        .child(mode_btn("mode-live", tr.mode_live, EditorMode::LivePreview))
         .child(mode_btn("mode-split", tr.mode_split, EditorMode::Split))
         .child(mode_btn("mode-reading", tr.mode_reading, EditorMode::Reading));
 
@@ -314,10 +315,12 @@ fn activity_rail(s: &AppState, t: &ForgeTheme) -> El {
                     s.editor_mode == EditorMode::Split,
                     |s, _| {
                         s.editor_mode = match s.editor_mode {
-                            EditorMode::Source => EditorMode::Split,
+                            EditorMode::Source => EditorMode::LivePreview,
+                            EditorMode::LivePreview => EditorMode::Split,
                             EditorMode::Split => EditorMode::Reading,
                             EditorMode::Reading => EditorMode::Source,
                         };
+                        s.persist_session_now();
                     },
                 ))
                 .child(rail_btn(

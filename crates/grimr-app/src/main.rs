@@ -2,6 +2,7 @@
 
 mod graph;
 mod i18n;
+mod live_preview;
 mod session;
 mod state;
 mod theme;
@@ -78,6 +79,10 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         s.editor_mode = EditorMode::Reading;
         return true;
     }
+    if ev.is_command('4') {
+        s.editor_mode = EditorMode::LivePreview;
+        return true;
+    }
     if ev.is_command('t') && ev.mods.shift {
         s.dark = !s.dark;
         return true;
@@ -113,6 +118,17 @@ fn main() {
             ("pt", scene_pt),
             ("reading", scene_reading),
             ("source", scene_source),
+            ("live", |s| {
+                s.editor_mode = EditorMode::LivePreview;
+                if let Some(tab) = s.tabs.get_mut(s.active_tab) {
+                    let pos = tab.editor.text.find("Grimr separates").unwrap_or(0);
+                    tab.editor.set_caret(pos);
+                }
+            }),
+            ("canvas", |s| {
+                s.open_note(&vault_core::NoteId("boards/roadmap.canvas".into()));
+                s.editor_mode = EditorMode::Reading;
+            }),
             ("graph", |s| s.prepare_graph_scene(false, true)),
             ("graph-light", |s| s.prepare_graph_scene(false, false)),
             ("graph-focus", |s| s.prepare_graph_scene(true, true)),
@@ -510,5 +526,51 @@ mod ui_tests {
         assert!(alpha_disk.contains("[[Gamma]]"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_phase3b_live_preview_and_2d_canvas_editor() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(
+            sample_vault_state(),
+            views::shell::view,
+            (1320.0, 820.0),
+            env,
+        );
+        rt.frame(0.0);
+
+        // 1. Switch to Live Preview mode via topbar button
+        click_key(&mut rt, "mode-live");
+        assert_eq!(rt.state.editor_mode, EditorMode::LivePreview);
+
+        // 2. Open roadmap.canvas -> 2D GPU canvas renders nodes & toolbar
+        click_key(&mut rt, "file:boards/roadmap.canvas");
+        assert!(rt.find("json-canvas-gpu").is_some());
+        assert!(rt.find("canvas-node:n-ui").is_some());
+        let initial_nodes = rt
+            .state
+            .active_tab()
+            .unwrap()
+            .canvas
+            .as_ref()
+            .unwrap()
+            .nodes
+            .len();
+
+        // 3. Click "+ Card" -> adds a new JSON Canvas text node & serializes valid JSON
+        click_key(&mut rt, "canvas-add-node");
+        let tab = rt.state.active_tab().unwrap();
+        let new_nodes = tab.canvas.as_ref().unwrap().nodes.len();
+        assert_eq!(new_nodes, initial_nodes + 1);
+        assert!(vault_core::CanvasDocument::from_json_str(&tab.editor.text).is_ok());
+
+        // 4. Zoom & recenter on 2D canvas
+        click_key(&mut rt, "canvas-zoom-in");
+        assert!(rt.state.canvas_view.camera.zoom > 1.0);
+        click_key(&mut rt, "canvas-recenter");
+        assert!((rt.state.canvas_view.camera.zoom - 1.0).abs() < 1e-4);
     }
 }

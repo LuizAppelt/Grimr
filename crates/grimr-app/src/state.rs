@@ -23,6 +23,7 @@ use crate::session::{
     load_app_config, load_vault_session, save_app_config, save_vault_session,
 };
 use crate::theme::ForgeTheme;
+use crate::views::canvas::CanvasViewState;
 
 pub const AUTOSAVE_DEBOUNCE_SECS: f64 = 0.30;
 const OVERLAY_RESULT_LIMIT: usize = 30;
@@ -30,6 +31,7 @@ const OVERLAY_RESULT_LIMIT: usize = 30;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EditorMode {
     Source,
+    LivePreview,
     #[default]
     Split,
     Reading,
@@ -81,6 +83,7 @@ pub enum CommandId {
     ToggleSidebar,
     ToggleInspector,
     ModeSource,
+    ModeLive,
     ModeSplit,
     ModeReading,
     OpenVault,
@@ -272,6 +275,7 @@ pub struct AppState {
     pub indexed_note_ids: Vec<NoteId>,
     pub graph_snapshot: GraphSnapshot,
     pub graph: GraphViewState,
+    pub canvas_view: CanvasViewState,
     pub graph_view_open: bool,
     prev_sidebars: Option<(bool, bool)>,
     last_poll_clock: Option<f64>,
@@ -367,6 +371,7 @@ impl AppState {
             indexed_note_ids: Vec::new(),
             graph_snapshot: GraphSnapshot::default(),
             graph: GraphViewState::default(),
+            canvas_view: CanvasViewState::default(),
             graph_view_open: false,
             prev_sidebars: None,
             last_poll_clock: None,
@@ -474,6 +479,7 @@ impl AppState {
                 };
                 self.editor_mode = match sess.editor_mode.as_str() {
                     "source" => EditorMode::Source,
+                    "live" => EditorMode::LivePreview,
                     "reading" => EditorMode::Reading,
                     _ => EditorMode::Split,
                 };
@@ -530,6 +536,7 @@ impl AppState {
             active_tab: self.active_tab,
             editor_mode: match self.editor_mode {
                 EditorMode::Source => "source".into(),
+                EditorMode::LivePreview => "live".into(),
                 EditorMode::Split => "split".into(),
                 EditorMode::Reading => "reading".into(),
             },
@@ -571,6 +578,9 @@ impl AppState {
         if let Some(idx) = self.tabs.iter().position(|t| &t.id == id) {
             self.active_tab = idx;
             self.exit_graph_view();
+            if self.tabs[idx].is_canvas {
+                self.recenter_active_canvas();
+            }
             if !self.backlinks_cache.contains_key(id) {
                 let _ = self.index_tx.send(IndexCmd::RequestBacklinks { id: id.clone() });
             }
@@ -586,9 +596,13 @@ impl AppState {
             return false;
         };
         let tab = TabState::from_raw(vault, id.clone(), raw);
+        let is_canvas = tab.is_canvas;
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.exit_graph_view();
+        if is_canvas {
+            self.recenter_active_canvas();
+        }
         if !self.backlinks_cache.contains_key(id) {
             let _ = self.index_tx.send(IndexCmd::RequestBacklinks { id: id.clone() });
         }
@@ -1019,6 +1033,74 @@ impl AppState {
         }
     }
 
+    /// Moves a JSON Canvas node by `(dx, dy)` in world coordinates and schedules atomic JSON save.
+    pub fn move_active_canvas_node(&mut self, node_id: &str, dx: f64, dy: f64, tx: &mut Tx) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        let Some(doc) = tab.canvas.as_mut() else {
+            return;
+        };
+        let mut moved = false;
+        for node in &mut doc.nodes {
+            match node {
+                vault_core::CanvasNode::Text { id, x, y, .. }
+                | vault_core::CanvasNode::File { id, x, y, .. }
+                | vault_core::CanvasNode::Link { id, x, y, .. }
+                | vault_core::CanvasNode::Group { id, x, y, .. }
+                    if id == node_id =>
+                {
+                    *x = (*x + dx).round();
+                    *y = (*y + dy).round();
+                    moved = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if moved {
+            if let Ok(json) = doc.to_json_pretty() {
+                tab.editor.text = json;
+                self.mark_active_dirty(tx);
+            }
+        }
+    }
+
+    pub fn recenter_active_canvas(&mut self) {
+        if let Some(doc) = self.active_tab().and_then(|t| t.canvas.as_ref()).cloned() {
+            self.canvas_view.fit_document(&doc);
+        } else {
+            self.canvas_view.recenter();
+        }
+    }
+
+    /// Adds a new Text card to the active JSON Canvas document and schedules atomic save.
+    pub fn add_canvas_text_node(&mut self, tx: &mut Tx) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        let Some(doc) = tab.canvas.as_mut() else {
+            return;
+        };
+        let next_num = doc.nodes.len() + 1;
+        let new_id = format!("n-card-{next_num}");
+        let offset = (next_num as f64) * 28.0;
+        doc.nodes.push(vault_core::CanvasNode::Text {
+            id: new_id.clone(),
+            x: offset,
+            y: offset,
+            width: 240.0,
+            height: 110.0,
+            color: Some("4".into()),
+            text: format!("# Card {next_num}\nNew canvas note"),
+        });
+        self.canvas_view.selected_node_id = Some(new_id);
+        if let Ok(json) = doc.to_json_pretty() {
+            tab.editor.text = json;
+            self.mark_active_dirty(tx);
+        }
+    }
+
     pub fn active_completion(&self) -> Option<(CompletionTrigger, Vec<CompletionItem>)> {
         let tab = self.active_tab()?;
         if tab.is_canvas || self.editor_mode == EditorMode::Reading {
@@ -1189,6 +1271,7 @@ impl AppState {
             PaletteCommand { id: CommandId::ModeSource, label: tr.cmd_mode_source, shortcut: "Ctrl+1" },
             PaletteCommand { id: CommandId::ModeSplit, label: tr.cmd_mode_split, shortcut: "Ctrl+2" },
             PaletteCommand { id: CommandId::ModeReading, label: tr.cmd_mode_reading, shortcut: "Ctrl+3" },
+            PaletteCommand { id: CommandId::ModeLive, label: tr.cmd_mode_live, shortcut: "Ctrl+4" },
             PaletteCommand { id: CommandId::OpenVault, label: tr.cmd_open_vault, shortcut: "" },
         ];
         let q = self.overlay_query.text.trim().to_ascii_lowercase();
@@ -1320,6 +1403,12 @@ impl AppState {
                 self.close_overlay();
                 self.exit_graph_view();
                 self.editor_mode = EditorMode::Source;
+                self.persist_session_now();
+            }
+            CommandId::ModeLive => {
+                self.close_overlay();
+                self.exit_graph_view();
+                self.editor_mode = EditorMode::LivePreview;
                 self.persist_session_now();
             }
             CommandId::ModeSplit => {
