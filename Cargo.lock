@@ -1189,6 +1189,8 @@ name = "grimr-app"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "plugin-api",
+ "plugin-host",
  "rune",
  "rune-kit",
  "serde",

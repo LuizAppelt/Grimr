@@ -118,6 +118,15 @@ pub struct Strings {
     pub graph_links: &'static str,
     #[allow(dead_code)]
     pub graph_empty: &'static str,
+    pub plugins_tab: &'static str,
+    pub plugins_empty: &'static str,
+    pub plugin_enable: &'static str,
+    pub plugin_disable: &'static str,
+    pub plugin_reload: &'static str,
+    pub plugin_enabled: &'static str,
+    pub plugin_disabled: &'static str,
+    pub plugin_slots_heading: &'static str,
+    pub plugin_close_modal: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -212,6 +221,15 @@ const EN: Strings = Strings {
     graph_exit_focus: "Exit Focus",
     graph_links: "links",
     graph_empty: "No graph nodes to display.",
+    plugins_tab: "Plugins",
+    plugins_empty: "No plugins discovered in .grimr/plugins/.",
+    plugin_enable: "Enable",
+    plugin_disable: "Disable",
+    plugin_reload: "Reload",
+    plugin_enabled: "ON",
+    plugin_disabled: "OFF",
+    plugin_slots_heading: "PLUGIN PANELS",
+    plugin_close_modal: "Close",
 };
 
 const PT_BR: Strings = Strings {
@@ -306,6 +324,15 @@ const PT_BR: Strings = Strings {
     graph_exit_focus: "Sair do Foco",
     graph_links: "links",
     graph_empty: "Nenhum nó no grafo para exibir.",
+    plugins_tab: "Plugins",
+    plugins_empty: "Nenhum plugin encontrado em .grimr/plugins/.",
+    plugin_enable: "Ativar",
+    plugin_disable: "Desativar",
+    plugin_reload: "Recarregar",
+    plugin_enabled: "ATIVO",
+    plugin_disabled: "INATIVO",
+    plugin_slots_heading: "PAINÉIS DE PLUGINS",
+    plugin_close_modal: "Fechar",
 };
 
 pub fn strings(locale: Locale) -> &'static Strings {
