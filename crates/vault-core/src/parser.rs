@@ -378,3 +378,93 @@ pub fn toggle_task_at_line(raw: &str, line_1based: usize, checked: bool) -> Opti
     }
     None
 }
+
+/// Rewrites `[[wikilinks]]` and `![[embeds]]` outside code blocks that referenced `old_id`
+/// to point to `new_id`, preserving `#subpath` and `|alias` byte-for-byte.
+/// Returns `None` if no links in `raw` were affected.
+pub fn rewrite_wikilinks_on_rename(raw: &str, old_id: &NoteId, new_id: &NoteId) -> Option<String> {
+    let old_full = old_id.as_str().trim_end_matches(".md");
+    let old_short = old_id.title_from_filename();
+    let new_full = new_id.as_str().trim_end_matches(".md");
+    let new_short = new_id.title_from_filename();
+
+    let parsed = parse_note(old_id.clone(), PathBuf::new(), 0, raw);
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+
+    for link in &parsed.wikilinks {
+        let target_clean = link.target.trim().trim_end_matches(".md");
+        if target_clean.is_empty() {
+            continue;
+        }
+        let matches_full = target_clean.eq_ignore_ascii_case(old_full);
+        let matches_short = target_clean.eq_ignore_ascii_case(&old_short);
+        if !matches_full && !matches_short {
+            continue;
+        }
+
+        let new_target = if target_clean.contains('/') {
+            new_full
+        } else {
+            new_short.as_str()
+        };
+        let mut rebuilt = String::new();
+        if link.is_embed {
+            rebuilt.push('!');
+        }
+        rebuilt.push_str("[[");
+        rebuilt.push_str(new_target);
+        if let Some(sub) = &link.subpath {
+            rebuilt.push_str(sub);
+        }
+        if let Some(alias) = &link.alias {
+            rebuilt.push('|');
+            rebuilt.push_str(alias);
+        }
+        rebuilt.push_str("]]");
+
+        if &raw[link.byte_range.0..link.byte_range.1] != rebuilt {
+            replacements.push((link.byte_range.0, link.byte_range.1, rebuilt));
+        }
+    }
+
+    if replacements.is_empty() {
+        return None;
+    }
+
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut cursor = 0usize;
+    for (start, end, rep) in replacements {
+        out.push_str(&raw[cursor..start]);
+        out.push_str(&rep);
+        cursor = end;
+    }
+    out.push_str(&raw[cursor..]);
+    Some(out)
+}
+
+/// Extracts either the whole Markdown body (without frontmatter) when `heading` is `None`,
+/// or the slice under the first heading matching `heading` (case-insensitive) up to the next
+/// heading of equal or higher level.
+pub fn extract_heading_section(raw: &str, heading: Option<&str>) -> Option<String> {
+    let (_, body, body_offset) = split_frontmatter(raw);
+    let Some(target_heading) = heading.map(|h| h.trim().trim_start_matches('#').trim()) else {
+        return Some(body.trim().to_string());
+    };
+    if target_heading.is_empty() {
+        return Some(body.trim().to_string());
+    }
+
+    let parsed = parse_note(NoteId("embed.md".into()), PathBuf::new(), 0, raw);
+    let idx = parsed
+        .headings
+        .iter()
+        .position(|h| h.text.eq_ignore_ascii_case(target_heading))?;
+    let start_level = parsed.headings[idx].level;
+    let start_byte = parsed.headings[idx].byte_offset.max(body_offset);
+    let end_byte = parsed.headings[idx + 1..]
+        .iter()
+        .find(|h| h.level <= start_level)
+        .map(|h| h.byte_offset)
+        .unwrap_or(raw.len());
+    raw.get(start_byte..end_byte).map(|s| s.trim().to_string())
+}
