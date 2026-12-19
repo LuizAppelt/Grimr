@@ -6,6 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use plugin_api::{
+    HostRequest, PluginCommand, PluginEvent, PluginManifest, PluginResponse, PluginUiNode, UiSlot,
+};
+use plugin_host::{HostError, PluginHost, PluginRuntime};
 use rune::{FileDialogOptions, Span, TextEdit, Tx, Waker};
 use vault_core::{
     CanvasDocument, NoteId, ParsedNote, Vault, VaultError, VaultFsEvent, VaultTreeNode,
@@ -43,6 +47,7 @@ pub enum RightPanelTab {
     Outline,
     Properties,
     Links,
+    Plugins,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,7 +72,7 @@ pub enum ActiveOverlay {
     DeleteNote,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandId {
     QuickSwitcher,
     GlobalSearch,
@@ -87,6 +92,18 @@ pub enum CommandId {
     ModeSplit,
     ModeReading,
     OpenVault,
+    Plugin {
+        plugin_id: String,
+        command_id: String,
+    },
+}
+
+/// Declarative UI tree currently mounted by an active plugin into a [`UiSlot`].
+#[derive(Debug, Clone)]
+pub struct MountedPluginSlot {
+    pub plugin_id: String,
+    pub slot: UiSlot,
+    pub root: PluginUiNode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,11 +127,11 @@ pub struct CompletionItem {
     pub insert_text: String,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PaletteCommand {
     pub id: CommandId,
-    pub label: &'static str,
-    pub shortcut: &'static str,
+    pub label: String,
+    pub shortcut: String,
 }
 
 #[derive(Debug, Clone)]
@@ -302,6 +319,9 @@ pub struct AppState {
     pub gs_seq: u64,
     pub qs_results: Vec<QuickSwitchItem>,
     pub gs_results: Vec<SearchHit>,
+    pub plugin_host: PluginHost,
+    pub plugin_slots: Vec<MountedPluginSlot>,
+    pub plugin_commands: Vec<(String, PluginCommand)>,
     pub images: Arc<rune::image::ImageCache>,
     worker_tx: Sender<WorkerCmd>,
     worker_rx: Receiver<WorkerMsg>,
@@ -398,6 +418,9 @@ impl AppState {
             gs_seq: 0,
             qs_results: Vec::new(),
             gs_results: Vec::new(),
+            plugin_host: PluginHost::new(),
+            plugin_slots: Vec::new(),
+            plugin_commands: Vec::new(),
             images,
             worker_tx: cmd_tx,
             worker_rx: msg_rx,
@@ -526,8 +549,181 @@ impl AppState {
         }
 
         let active_id = self.active_tab().map(|t| t.id.clone());
+        let vault_root = vault.root().to_path_buf();
         let _ = self.index_tx.send(IndexCmd::OpenVault { vault, active_id });
+        self.reload_plugins_for_vault(&vault_root);
         self.persist_session_now();
+    }
+
+    /// Discovers `.grimr/plugins/` in `vault_root` and broadcasts `VaultLoaded`.
+    pub fn reload_plugins_for_vault(&mut self, vault_root: &Path) {
+        self.plugin_host = PluginHost::new();
+        self.plugin_slots.clear();
+        self.plugin_commands.clear();
+        let _report = self.plugin_host.discover_in_vault(vault_root);
+        let event = PluginEvent::VaultLoaded {
+            vault_name: self.vault_name.clone(),
+            note_count: self.total_notes,
+        };
+        self.dispatch_plugin_event(&event);
+    }
+
+    /// Registers an in-memory native plugin (used by built-in extensions and headless UI tests).
+    pub fn register_native_plugin<F>(
+        &mut self,
+        manifest: PluginManifest,
+        factory: F,
+    ) -> Result<(), HostError>
+    where
+        F: Fn() -> Box<dyn PluginRuntime> + Send + Sync + 'static,
+    {
+        let id = manifest.id.clone();
+        let resp = self.plugin_host.register_native_plugin(manifest, factory)?;
+        self.apply_plugin_response(&id, resp);
+        Ok(())
+    }
+
+    /// Broadcasts an event to all enabled plugins and applies their responses.
+    pub fn dispatch_plugin_event(&mut self, event: &PluginEvent) {
+        let results = self.plugin_host.broadcast(event);
+        for (plugin_id, res) in results {
+            if let Ok(resp) = res {
+                self.apply_plugin_response(&plugin_id, resp);
+            }
+        }
+    }
+
+    /// Dispatches a declarative UI button/checkbox action back to its owning plugin.
+    pub fn trigger_plugin_ui_action(
+        &mut self,
+        plugin_id: &str,
+        action_id: &str,
+        payload: serde_json::Value,
+    ) {
+        let ev = PluginEvent::UiActionTriggered {
+            action_id: action_id.to_string(),
+            payload,
+        };
+        if let Ok(resp) = self.plugin_host.dispatch(plugin_id, ev) {
+            self.apply_plugin_response(plugin_id, resp);
+        }
+    }
+
+    /// Invokes a plugin-registered Command Palette command.
+    pub fn invoke_plugin_command(&mut self, plugin_id: &str, command_id: &str) {
+        let ev = PluginEvent::CommandInvoked {
+            command_id: command_id.to_string(),
+        };
+        if let Ok(resp) = self.plugin_host.dispatch(plugin_id, ev) {
+            self.apply_plugin_response(plugin_id, resp);
+        }
+    }
+
+    /// Enables a plugin without restarting the app.
+    pub fn enable_plugin(&mut self, plugin_id: &str) {
+        if let Ok(resp) = self.plugin_host.enable(plugin_id) {
+            self.apply_plugin_response(plugin_id, resp);
+            if self.vault.is_some() {
+                let ev = PluginEvent::VaultLoaded {
+                    vault_name: self.vault_name.clone(),
+                    note_count: self.total_notes,
+                };
+                if let Ok(resp) = self.plugin_host.dispatch(plugin_id, ev) {
+                    self.apply_plugin_response(plugin_id, resp);
+                }
+            }
+        }
+    }
+
+    /// Disables a plugin without restarting the app, unmounting its UI slots and commands.
+    pub fn disable_plugin(&mut self, plugin_id: &str) {
+        if self.plugin_host.disable(plugin_id).is_ok() {
+            self.plugin_slots.retain(|s| s.plugin_id != plugin_id);
+            self.plugin_commands.retain(|(pid, _)| pid != plugin_id);
+        }
+    }
+
+    /// Hot-reloads a plugin from disk or its native factory without restarting the app.
+    pub fn reload_plugin(&mut self, plugin_id: &str) {
+        self.plugin_slots.retain(|s| s.plugin_id != plugin_id);
+        self.plugin_commands.retain(|(pid, _)| pid != plugin_id);
+        if let Ok(resp) = self.plugin_host.reload(plugin_id) {
+            self.apply_plugin_response(plugin_id, resp);
+            if self.vault.is_some() {
+                let ev = PluginEvent::VaultLoaded {
+                    vault_name: self.vault_name.clone(),
+                    note_count: self.total_notes,
+                };
+                if let Ok(resp) = self.plugin_host.dispatch(plugin_id, ev) {
+                    self.apply_plugin_response(plugin_id, resp);
+                }
+            }
+        }
+    }
+
+    /// Dismisses an active plugin modal slot.
+    pub fn dismiss_plugin_modal(&mut self, plugin_id: &str, modal_id: &str) {
+        self.plugin_slots.retain(|m| {
+            !(m.plugin_id == plugin_id
+                && matches!(&m.slot, UiSlot::Modal { modal_id: mid, .. } if mid == modal_id))
+        });
+    }
+
+    fn apply_plugin_response(&mut self, plugin_id: &str, resp: PluginResponse) {
+        for cmd in resp.commands {
+            if let Some(existing) = self
+                .plugin_commands
+                .iter_mut()
+                .find(|(pid, c)| pid == plugin_id && c.id == cmd.id)
+            {
+                existing.1 = cmd;
+            } else {
+                self.plugin_commands.push((plugin_id.to_string(), cmd));
+            }
+        }
+
+        for update in resp.ui_updates {
+            if let Some(existing) = self
+                .plugin_slots
+                .iter_mut()
+                .find(|m| m.plugin_id == plugin_id && m.slot == update.slot)
+            {
+                existing.root = update.root;
+            } else {
+                self.plugin_slots.push(MountedPluginSlot {
+                    plugin_id: plugin_id.to_string(),
+                    slot: update.slot,
+                    root: update.root,
+                });
+            }
+        }
+
+        for req in resp.requests {
+            match req {
+                HostRequest::OpenNote { note_id } => {
+                    let direct = NoteId(note_id.clone());
+                    if !self.open_note(&direct) {
+                        self.open_wikilink(&note_id);
+                    }
+                }
+                HostRequest::ShowNotice { message, .. } => {
+                    self.save_status = SaveStatus::Info(message);
+                }
+                HostRequest::CreateNote { note_id, content }
+                | HostRequest::WriteNote { note_id, content } => {
+                    if let Some(vault) = self.vault.clone() {
+                        let id = NoteId(note_id);
+                        if vault.write_note_atomic(&id, &content).is_ok() {
+                            self.tree = vault.scan_tree().unwrap_or_default();
+                            self.indexed_note_ids.clear();
+                            collect_md_from_tree(&self.tree, &mut self.indexed_note_ids);
+                            self.total_notes = self.indexed_note_ids.len();
+                        }
+                    }
+                }
+                HostRequest::ReadNote { .. } | HostRequest::QueryIndex { .. } => {}
+            }
+        }
     }
 
     pub fn snapshot_session(&self) -> VaultSession {
@@ -587,6 +783,9 @@ impl AppState {
             if persist {
                 self.persist_session_now();
             }
+            self.dispatch_plugin_event(&PluginEvent::NoteOpened {
+                note_id: id.0.clone(),
+            });
             return true;
         }
         let Some(vault) = self.vault.as_ref() else {
@@ -609,6 +808,9 @@ impl AppState {
         if persist {
             self.persist_session_now();
         }
+        self.dispatch_plugin_event(&PluginEvent::NoteOpened {
+            note_id: id.0.clone(),
+        });
         true
     }
 
@@ -1254,29 +1456,39 @@ impl AppState {
 
     pub fn filtered_commands(&self) -> Vec<PaletteCommand> {
         let tr = strings(self.locale);
-        let all = [
-            PaletteCommand { id: CommandId::QuickSwitcher, label: tr.cmd_quick_switcher, shortcut: "Ctrl+O" },
-            PaletteCommand { id: CommandId::GlobalSearch, label: tr.cmd_global_search, shortcut: "Ctrl+Shift+F" },
-            PaletteCommand { id: CommandId::ToggleGraph, label: tr.cmd_toggle_graph, shortcut: "Ctrl+G" },
-            PaletteCommand { id: CommandId::ToggleGraphFocus, label: tr.cmd_toggle_graph_focus, shortcut: "F11" },
-            PaletteCommand { id: CommandId::NewNote, label: tr.cmd_new_note, shortcut: "Ctrl+N" },
-            PaletteCommand { id: CommandId::NewFolder, label: tr.cmd_new_folder, shortcut: "" },
-            PaletteCommand { id: CommandId::RenameNote, label: tr.cmd_rename_note, shortcut: "F2" },
-            PaletteCommand { id: CommandId::DeleteNote, label: tr.cmd_delete_note, shortcut: "" },
-            PaletteCommand { id: CommandId::SaveNote, label: tr.cmd_save_note, shortcut: "Ctrl+S" },
-            PaletteCommand { id: CommandId::ToggleTheme, label: tr.cmd_toggle_theme, shortcut: "Ctrl+Shift+T" },
-            PaletteCommand { id: CommandId::ToggleLocale, label: tr.cmd_toggle_locale, shortcut: "" },
-            PaletteCommand { id: CommandId::ToggleSidebar, label: tr.cmd_toggle_sidebar, shortcut: "Ctrl+B" },
-            PaletteCommand { id: CommandId::ToggleInspector, label: tr.cmd_toggle_inspector, shortcut: "" },
-            PaletteCommand { id: CommandId::ModeSource, label: tr.cmd_mode_source, shortcut: "Ctrl+1" },
-            PaletteCommand { id: CommandId::ModeSplit, label: tr.cmd_mode_split, shortcut: "Ctrl+2" },
-            PaletteCommand { id: CommandId::ModeReading, label: tr.cmd_mode_reading, shortcut: "Ctrl+3" },
-            PaletteCommand { id: CommandId::ModeLive, label: tr.cmd_mode_live, shortcut: "Ctrl+4" },
-            PaletteCommand { id: CommandId::OpenVault, label: tr.cmd_open_vault, shortcut: "" },
+        let mut all = vec![
+            PaletteCommand { id: CommandId::QuickSwitcher, label: tr.cmd_quick_switcher.into(), shortcut: "Ctrl+O".into() },
+            PaletteCommand { id: CommandId::GlobalSearch, label: tr.cmd_global_search.into(), shortcut: "Ctrl+Shift+F".into() },
+            PaletteCommand { id: CommandId::ToggleGraph, label: tr.cmd_toggle_graph.into(), shortcut: "Ctrl+G".into() },
+            PaletteCommand { id: CommandId::ToggleGraphFocus, label: tr.cmd_toggle_graph_focus.into(), shortcut: "F11".into() },
+            PaletteCommand { id: CommandId::NewNote, label: tr.cmd_new_note.into(), shortcut: "Ctrl+N".into() },
+            PaletteCommand { id: CommandId::NewFolder, label: tr.cmd_new_folder.into(), shortcut: String::new() },
+            PaletteCommand { id: CommandId::RenameNote, label: tr.cmd_rename_note.into(), shortcut: "F2".into() },
+            PaletteCommand { id: CommandId::DeleteNote, label: tr.cmd_delete_note.into(), shortcut: String::new() },
+            PaletteCommand { id: CommandId::SaveNote, label: tr.cmd_save_note.into(), shortcut: "Ctrl+S".into() },
+            PaletteCommand { id: CommandId::ToggleTheme, label: tr.cmd_toggle_theme.into(), shortcut: "Ctrl+Shift+T".into() },
+            PaletteCommand { id: CommandId::ToggleLocale, label: tr.cmd_toggle_locale.into(), shortcut: String::new() },
+            PaletteCommand { id: CommandId::ToggleSidebar, label: tr.cmd_toggle_sidebar.into(), shortcut: "Ctrl+B".into() },
+            PaletteCommand { id: CommandId::ToggleInspector, label: tr.cmd_toggle_inspector.into(), shortcut: String::new() },
+            PaletteCommand { id: CommandId::ModeSource, label: tr.cmd_mode_source.into(), shortcut: "Ctrl+1".into() },
+            PaletteCommand { id: CommandId::ModeSplit, label: tr.cmd_mode_split.into(), shortcut: "Ctrl+2".into() },
+            PaletteCommand { id: CommandId::ModeReading, label: tr.cmd_mode_reading.into(), shortcut: "Ctrl+3".into() },
+            PaletteCommand { id: CommandId::ModeLive, label: tr.cmd_mode_live.into(), shortcut: "Ctrl+4".into() },
+            PaletteCommand { id: CommandId::OpenVault, label: tr.cmd_open_vault.into(), shortcut: String::new() },
         ];
+        for (plugin_id, cmd) in &self.plugin_commands {
+            all.push(PaletteCommand {
+                id: CommandId::Plugin {
+                    plugin_id: plugin_id.clone(),
+                    command_id: cmd.id.clone(),
+                },
+                label: cmd.title.clone(),
+                shortcut: cmd.default_shortcut.clone().unwrap_or_default(),
+            });
+        }
         let q = self.overlay_query.text.trim().to_ascii_lowercase();
         if q.is_empty() {
-            return all.to_vec();
+            return all;
         }
         all.into_iter()
             .filter(|cmd| {
@@ -1340,7 +1552,7 @@ impl AppState {
             }
             ActiveOverlay::CommandPalette => {
                 let cmds = self.filtered_commands();
-                if let Some(cmd) = cmds.get(idx).copied() {
+                if let Some(cmd) = cmds.get(idx).cloned() {
                     self.run_command(cmd.id, tx);
                 }
             }
@@ -1436,6 +1648,13 @@ impl AppState {
                     }
                 });
             }
+            CommandId::Plugin {
+                plugin_id,
+                command_id,
+            } => {
+                self.close_overlay();
+                self.invoke_plugin_command(&plugin_id, &command_id);
+            }
         }
     }
 
@@ -1470,8 +1689,12 @@ impl AppState {
                 WorkerMsg::Saved { id, result } => match result {
                     Ok(()) => {
                         self.save_status = SaveStatus::Saved;
+                        let saved_note_id = id.0.clone();
                         let active_id = self.active_tab().map(|t| t.id.clone());
                         let _ = self.index_tx.send(IndexCmd::NoteSaved { id, active_id });
+                        self.dispatch_plugin_event(&PluginEvent::NoteSaved {
+                            note_id: saved_note_id,
+                        });
                     }
                     Err(e) => {
                         self.save_status = SaveStatus::Error(e);

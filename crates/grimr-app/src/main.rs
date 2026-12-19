@@ -573,4 +573,141 @@ mod ui_tests {
         click_key(&mut rt, "canvas-recenter");
         assert!((rt.state.canvas_view.camera.zoom - 1.0).abs() < 1e-4);
     }
+
+    #[test]
+    fn headless_plugin_renderer_and_live_toggle() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use plugin_api::{
+            CURRENT_API_VERSION, PluginCommand, PluginEvent, PluginManifest, PluginPermission,
+            PluginResponse, PluginUiNode, SlotRender, UiSlot,
+        };
+        use plugin_host::NativePlugin;
+
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut state = sample_vault_state();
+        let clicks = Arc::new(AtomicUsize::new(0));
+        let clicks_for_plugin = Arc::clone(&clicks);
+
+        let build_response = |count: usize| PluginResponse {
+            commands: vec![PluginCommand {
+                id: "demo.ping".into(),
+                title: "Demo Plugin: Ping".into(),
+                default_shortcut: None,
+            }],
+            ui_updates: vec![
+                SlotRender {
+                    slot: UiSlot::RightSidebar {
+                        panel_id: "summary".into(),
+                        title: "Demo Summary".into(),
+                        icon: "spark".into(),
+                    },
+                    root: PluginUiNode::Column {
+                        gap: 6.0,
+                        children: vec![
+                            PluginUiNode::Badge {
+                                text: format!("clicks:{count}"),
+                            },
+                            PluginUiNode::Table {
+                                headers: vec!["Key".into(), "Val".into()],
+                                rows: vec![vec!["Clicks".into(), count.to_string()]],
+                            },
+                            PluginUiNode::Button {
+                                label: "Increment".into(),
+                                action_id: "inc".into(),
+                                payload: serde_json::json!({ "delta": 1 }),
+                            },
+                            PluginUiNode::NoteLink {
+                                note_id: "Welcome.md".into(),
+                                label: "Open Welcome".into(),
+                            },
+                        ],
+                    },
+                },
+                SlotRender {
+                    slot: UiSlot::StatusBar {
+                        item_id: "counter".into(),
+                        priority: 1,
+                    },
+                    root: PluginUiNode::Badge {
+                        text: format!("P:{count}"),
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+
+        let manifest = PluginManifest {
+            id: "demo-ui".into(),
+            name: "Demo UI".into(),
+            version: "0.1.0".into(),
+            api_version: CURRENT_API_VERSION,
+            entry: "native".into(),
+            permissions: vec![PluginPermission::UiSidebar, PluginPermission::UiStatusBar],
+            runtime: Some("native".into()),
+            description: None,
+        };
+
+        state
+            .register_native_plugin(manifest, move || {
+                let c_load = Arc::clone(&clicks_for_plugin);
+                let c_ev = Arc::clone(&clicks_for_plugin);
+                Box::new(
+                    NativePlugin::new(move |ev| match ev {
+                        PluginEvent::UiActionTriggered { action_id, .. } if action_id == "inc" => {
+                            let next = c_ev.fetch_add(1, Ordering::SeqCst) + 1;
+                            Ok(build_response(next))
+                        }
+                        _ => Ok(PluginResponse::default()),
+                    })
+                    .with_on_load(move |_| Ok(build_response(c_load.load(Ordering::SeqCst)))),
+                )
+            })
+            .expect("register demo plugin");
+
+        let mut rt = Runtime::new(state, views::shell::view, (1320.0, 820.0), env);
+        rt.frame(0.0);
+
+        // StatusBar slot is mounted immediately and Command Palette exposes plugin command
+        assert!(rt.find("pstatus-demo-ui-counter").is_some());
+        assert!(rt
+            .state
+            .filtered_commands()
+            .iter()
+            .any(|c| c.label == "Demo Plugin: Ping"));
+
+        // Switch right inspector to Plugins tab -> card + declarative UI nodes render
+        click_key(&mut rt, "rtab-plugins");
+        assert_eq!(rt.state.right_panel, RightPanelTab::Plugins);
+        assert!(rt.find("plugin-card-demo-ui").is_some());
+        assert!(rt.find("pslot-demo-ui-summary-c1-table").is_some());
+        assert!(rt.find("pslot-demo-ui-summary-c0-badge").is_some());
+
+        // Click rendered PluginUiNode::Button -> dispatches UiActionTriggered and updates state
+        click_key(&mut rt, "pslot-demo-ui-summary-c2-btn-inc");
+        assert_eq!(clicks.load(Ordering::SeqCst), 1);
+        assert_eq!(rt.state.plugin_host.telemetry("demo-ui").unwrap().calls, 1);
+
+        // Click rendered PluginUiNode::NoteLink -> opens Welcome.md
+        click_key(&mut rt, "pslot-demo-ui-summary-c3-link-Welcome.md");
+        assert_eq!(rt.state.active_tab().unwrap().id.as_str(), "Welcome.md");
+
+        // Disable plugin live without restart -> slots & commands unmount
+        click_key(&mut rt, "plugin-toggle-demo-ui");
+        assert!(!rt.state.plugin_host.plugin_info("demo-ui").unwrap().enabled);
+        assert!(rt.state.plugin_slots.is_empty());
+        assert!(rt.state.plugin_commands.is_empty());
+        assert!(rt.find("pstatus-demo-ui-counter").is_none());
+
+        // Re-enable plugin live without restart -> slots & commands remount
+        click_key(&mut rt, "plugin-toggle-demo-ui");
+        assert!(rt.state.plugin_host.plugin_info("demo-ui").unwrap().enabled);
+        assert_eq!(rt.state.plugin_slots.len(), 2);
+        assert!(rt.find("pstatus-demo-ui-counter").is_some());
+        assert!(rt.find("pslot-demo-ui-summary-c1-table").is_some());
+    }
 }

@@ -1,8 +1,11 @@
+use plugin_api::UiSlot;
+use plugin_host::PluginState;
 use rune::{Cursor, El, ScrollSpec, col, el, row, text};
 
 use crate::i18n::strings;
 use crate::state::{AppState, RightPanelTab};
 use crate::theme::ForgeTheme;
+use crate::views::plugin_renderer;
 
 pub fn right_inspector(s: &AppState, t: &ForgeTheme) -> El {
     let tr = strings(s.locale);
@@ -34,17 +37,23 @@ pub fn right_inspector(s: &AppState, t: &ForgeTheme) -> El {
         .gap(3.0)
         .child(tab_btn("rtab-outline", tr.outline, RightPanelTab::Outline))
         .child(tab_btn("rtab-props", tr.properties, RightPanelTab::Properties))
-        .child(tab_btn("rtab-links", tr.links, RightPanelTab::Links));
+        .child(tab_btn("rtab-links", tr.links, RightPanelTab::Links))
+        .child(tab_btn("rtab-plugins", tr.plugins_tab, RightPanelTab::Plugins));
 
-    let body = match s.active_tab() {
-        None => col()
-            .padding(12.0)
-            .child(text(tr.no_open_note).font(t.ui(12.0, 400.0)).color(t.text_faint)),
-        Some(tab) => match s.right_panel {
-            RightPanelTab::Outline => outline_view(tab, tr.no_headings, t),
-            RightPanelTab::Properties => properties_view(tab, tr.no_properties, tr.tags_label, t),
-            RightPanelTab::Links => links_view(s, tab, tr, t),
-        },
+    let body = if s.right_panel == RightPanelTab::Plugins {
+        plugins_view(s, tr, t)
+    } else {
+        match s.active_tab() {
+            None => col()
+                .padding(12.0)
+                .child(text(tr.no_open_note).font(t.ui(12.0, 400.0)).color(t.text_faint)),
+            Some(tab) => match s.right_panel {
+                RightPanelTab::Outline => outline_view(tab, tr.no_headings, t),
+                RightPanelTab::Properties => properties_view(tab, tr.no_properties, tr.tags_label, t),
+                RightPanelTab::Links => links_view(s, tab, tr, t),
+                RightPanelTab::Plugins => unreachable!(),
+            },
+        }
     };
 
     col()
@@ -264,6 +273,187 @@ fn links_view(
                     .on_press(move |s: &mut AppState| {
                         s.open_wikilink(&target);
                     }),
+            );
+        }
+    }
+
+    list
+}
+
+fn plugins_view(s: &AppState, tr: &crate::i18n::Strings, t: &ForgeTheme) -> El {
+    let mut list = col().key("inspector-plugins").w_full().padding(10.0).gap(8.0);
+    let plugins = s.plugin_host.list_plugins();
+
+    if plugins.is_empty() {
+        list = list.child(
+            text(tr.plugins_empty)
+                .w_full()
+                .wrap()
+                .font(t.ui(11.5, 400.0))
+                .color(t.text_faint),
+        );
+    } else {
+        for info in plugins {
+            let pid = info.manifest.id.clone();
+            let pid_toggle = pid.clone();
+            let pid_reload = pid.clone();
+            let enabled = info.enabled;
+            let (badge_text, badge_color) = match &info.state {
+                PluginState::Enabled => (tr.plugin_enabled, t.accent),
+                PluginState::Disabled => (tr.plugin_disabled, t.text_faint),
+                PluginState::Failed(_) => ("ERR", t.warn),
+            };
+            let toggle_label = if enabled {
+                tr.plugin_disable
+            } else {
+                tr.plugin_enable
+            };
+            let tel = &info.telemetry;
+            let metrics = format!(
+                "start {:.1}ms · avg {:.1}ms · {} calls · {} to",
+                tel.startup_ms, tel.avg_call_ms, tel.calls, tel.timeouts
+            );
+
+            let mut card = col()
+                .key(format!("plugin-card-{pid}"))
+                .w_full()
+                .padding(8.0)
+                .gap(5.0)
+                .radius(4.0)
+                .fill(t.surface)
+                .border(1.0, t.border)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(6.0)
+                        .child(
+                            text(format!("{} v{}", info.manifest.name, info.manifest.version))
+                                .font(t.ui(11.5, 600.0))
+                                .color(t.text),
+                        )
+                        .child(
+                            el().px(5.0)
+                                .py(1.0)
+                                .radius(3.0)
+                                .fill(t.editor_bg)
+                                .child(
+                                    text(badge_text)
+                                        .font(t.mono(9.5, 600.0))
+                                        .color(badge_color),
+                                ),
+                        ),
+                )
+                .child(
+                    text(metrics)
+                        .w_full()
+                        .wrap()
+                        .font(t.mono(9.5, 400.0))
+                        .color(t.text_muted),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .child(
+                            el().key(format!("plugin-toggle-{pid}"))
+                                .role("button")
+                                .label(toggle_label)
+                                .px(7.0)
+                                .py(3.0)
+                                .radius(3.0)
+                                .fill(t.editor_bg)
+                                .border(1.0, t.border)
+                                .hover_fill(t.surface_hover)
+                                .cursor(Cursor::Pointer)
+                                .child(
+                                    text(toggle_label)
+                                        .font(t.mono(10.0, 500.0))
+                                        .color(if enabled { t.warn } else { t.accent }),
+                                )
+                                .on_press(move |s: &mut AppState| {
+                                    if enabled {
+                                        s.disable_plugin(&pid_toggle);
+                                    } else {
+                                        s.enable_plugin(&pid_toggle);
+                                    }
+                                }),
+                        )
+                        .child(
+                            el().key(format!("plugin-reload-{pid}"))
+                                .role("button")
+                                .label(tr.plugin_reload)
+                                .px(7.0)
+                                .py(3.0)
+                                .radius(3.0)
+                                .fill(t.editor_bg)
+                                .border(1.0, t.border)
+                                .hover_fill(t.surface_hover)
+                                .cursor(Cursor::Pointer)
+                                .child(
+                                    text(tr.plugin_reload)
+                                        .font(t.mono(10.0, 500.0))
+                                        .color(t.text_muted),
+                                )
+                                .on_press(move |s: &mut AppState| {
+                                    s.reload_plugin(&pid_reload);
+                                }),
+                        ),
+                );
+
+            if let Some(err) = &tel.last_error {
+                card = card.child(
+                    text(err.clone())
+                        .w_full()
+                        .wrap()
+                        .font(t.mono(9.5, 400.0))
+                        .color(t.warn),
+                );
+            }
+
+            list = list.child(card);
+        }
+    }
+
+    let sidebar_slots: Vec<_> = s
+        .plugin_slots
+        .iter()
+        .filter_map(|m| match &m.slot {
+            UiSlot::RightSidebar {
+                panel_id, title, ..
+            }
+            | UiSlot::LeftSidebar {
+                panel_id, title, ..
+            } => Some((m.plugin_id.as_str(), panel_id.as_str(), title.as_str(), &m.root)),
+            _ => None,
+        })
+        .collect();
+
+    if !sidebar_slots.is_empty() {
+        list = list.child(el().h(4.0)).child(
+            text(tr.plugin_slots_heading)
+                .font(t.mono(10.0, 600.0))
+                .color(t.text_faint),
+        );
+        for (pid, panel_id, title, root) in sidebar_slots {
+            let key_prefix = format!("pslot-{pid}-{panel_id}");
+            list = list.child(
+                col()
+                    .key(key_prefix.clone())
+                    .w_full()
+                    .padding(8.0)
+                    .gap(6.0)
+                    .radius(4.0)
+                    .fill(t.surface)
+                    .border(1.0, t.border)
+                    .child(
+                        text(title.to_string())
+                            .font(t.ui(11.5, 600.0))
+                            .color(t.accent),
+                    )
+                    .child(plugin_renderer::render_plugin_node(
+                        pid, &key_prefix, root, t,
+                    )),
             );
         }
     }

@@ -361,7 +361,7 @@ fn command_palette_list(s: &AppState, t: &ForgeTheme) -> El {
         let mut r = row()
             .key(format!("cp-item-{idx}"))
             .role("option")
-            .label(cmd.label)
+            .label(cmd.label.clone())
             .w_full()
             .px(10.0)
             .py(7.0)
@@ -377,7 +377,7 @@ fn command_palette_list(s: &AppState, t: &ForgeTheme) -> El {
             })
             .hover_fill(if is_selected { t.accent_soft } else { t.surface })
             .child(
-                text(cmd.label)
+                text(cmd.label.clone())
                     .font(t.ui(12.5, if is_selected { 600.0 } else { 400.0 }))
                     .color(if is_selected { t.accent } else { t.text }),
             )
@@ -393,7 +393,7 @@ fn command_palette_list(s: &AppState, t: &ForgeTheme) -> El {
                     .fill(t.surface)
                     .border(1.0, t.border)
                     .child(
-                        text(cmd.shortcut)
+                        text(cmd.shortcut.clone())
                             .font(t.mono(10.0, 500.0))
                             .color(t.text_muted),
                     ),

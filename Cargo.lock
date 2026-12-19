@@ -1189,6 +1189,8 @@ name = "grimr-app"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "plugin-api",
+ "plugin-host",
  "rune",
  "rune-kit",
  "serde",
@@ -2755,10 +2757,25 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "plugin-api"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "plugin-host"
 version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "plugin-api",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
 
 [[package]]
 name = "png"

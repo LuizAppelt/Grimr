@@ -9,7 +9,7 @@ use crate::theme::{
     ForgeTheme, ICON_FILES, ICON_GRAPH, ICON_INSPECTOR, ICON_MOON, ICON_OPEN_FOLDER, ICON_PLUS,
     ICON_SAVE, ICON_SEARCH, ICON_SPLIT, ICON_SUN,
 };
-use crate::views::{editor, file_tree, graph, inspector, overlays};
+use crate::views::{editor, file_tree, graph, inspector, overlays, plugin_renderer};
 
 pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let t = ForgeTheme::build(s.dark);
@@ -79,6 +79,8 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
 
     if let Some(overlay) = overlays::render_overlay(s, &t) {
         root = root.child(overlay);
+    } else if let Some(modal) = plugin_renderer::render_plugin_modal(s, &t) {
+        root = root.child(modal);
     }
 
     root
@@ -390,6 +392,39 @@ fn status_bar(s: &AppState, t: &ForgeTheme) -> El {
         .map(|tab| (tab.word_count, tab.line_count))
         .unwrap_or((0, 0));
 
+    let mut right_status = row().gap(12.0).center_y();
+    for slot_el in plugin_renderer::render_status_bar_slots(s, t) {
+        right_status = right_status.child(slot_el);
+    }
+    right_status = right_status
+        .child(
+            text(format!("{} {}", s.total_notes, tr.notes_count))
+                .font(t.mono(10.5, 500.0))
+                .color(t.accent),
+        )
+        .child(
+            text("DX12 · wgpu · Rune")
+                .font(t.mono(10.5, 400.0))
+                .color(t.text_faint),
+        )
+        .child(
+            el().key("status-locale")
+                .cursor(Cursor::Pointer)
+                .px(5.0)
+                .py(1.0)
+                .radius(2.0)
+                .hover_fill(t.surface)
+                .child(
+                    text(s.locale.code())
+                        .font(t.mono(10.5, 600.0))
+                        .color(t.text_muted),
+                )
+                .on_press(|s: &mut AppState| {
+                    s.locale = s.locale.toggle();
+                    s.persist_session_now();
+                }),
+        );
+
     row()
         .key("status-bar")
         .w_full()
@@ -416,35 +451,5 @@ fn status_bar(s: &AppState, t: &ForgeTheme) -> El {
                         .color(t.text_muted),
                 ),
         )
-        .child(
-            row()
-                .gap(12.0)
-                .center_y()
-                .child(
-                    text(format!("{} {}", s.total_notes, tr.notes_count))
-                        .font(t.mono(10.5, 500.0))
-                        .color(t.accent),
-                )
-                .child(
-                    text("DX12 · wgpu · Rune")
-                        .font(t.mono(10.5, 400.0))
-                        .color(t.text_faint),
-                )
-                .child(
-                    el().key("status-locale")
-                        .cursor(Cursor::Pointer)
-                        .px(5.0).py(1.0)
-                        .radius(2.0)
-                        .hover_fill(t.surface)
-                        .child(
-                            text(s.locale.code())
-                                .font(t.mono(10.5, 600.0))
-                                .color(t.text_muted),
-                        )
-                        .on_press(|s: &mut AppState| {
-                            s.locale = s.locale.toggle();
-                            s.persist_session_now();
-                        }),
-                ),
-        )
+        .child(right_status)
 }
