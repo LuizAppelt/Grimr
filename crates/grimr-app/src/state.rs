@@ -9,7 +9,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use rune::{FileDialogOptions, Span, TextEdit, Tx, Waker};
 use vault_core::{
     CanvasDocument, NoteId, ParsedNote, Vault, VaultError, VaultFsEvent, VaultTreeNode,
-    VaultWatcher, parse_note, split_frontmatter, toggle_task_at_line,
+    VaultWatcher, extract_heading_section, parse_note, split_frontmatter, toggle_task_at_line,
 };
 use vault_index::{
     BacklinkEntry, GraphSnapshot, QuickSwitchItem, SearchHit, VaultIndex, normalize_wikilink_target,
@@ -18,6 +18,10 @@ use vault_index::{
 
 use crate::graph::GraphViewState;
 use crate::i18n::{Locale, strings};
+use crate::session::{
+    AppConfig, DEFAULT_LEFT_WIDTH, DEFAULT_RIGHT_WIDTH, DEFAULT_SPLIT_RATIO, VaultSession,
+    load_app_config, load_vault_session, save_app_config, save_vault_session,
+};
 use crate::theme::ForgeTheme;
 
 pub const AUTOSAVE_DEBOUNCE_SECS: f64 = 0.30;
@@ -45,6 +49,7 @@ pub enum SaveStatus {
     Dirty,
     Saving,
     SyncedExternal,
+    Info(String),
     Error(String),
 }
 
@@ -55,6 +60,9 @@ pub enum ActiveOverlay {
     QuickSwitcher,
     CommandPalette,
     GlobalSearch,
+    RenameNote,
+    NewFolder,
+    DeleteNote,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +72,9 @@ pub enum CommandId {
     ToggleGraph,
     ToggleGraphFocus,
     NewNote,
+    NewFolder,
+    RenameNote,
+    DeleteNote,
     SaveNote,
     ToggleTheme,
     ToggleLocale,
@@ -73,6 +84,27 @@ pub enum CommandId {
     ModeSplit,
     ModeReading,
     OpenVault,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionKind {
+    Wikilink,
+    Tag,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionTrigger {
+    pub kind: CompletionKind,
+    pub replace_start: usize,
+    pub replace_end: usize,
+    pub query: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionItem {
+    pub label: String,
+    pub detail: String,
+    pub insert_text: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -159,6 +191,11 @@ enum WorkerCmd {
         id: NoteId,
         content: String,
     },
+    SaveSession {
+        vault_root: PathBuf,
+        session: VaultSession,
+    },
+    SaveAppConfig(AppConfig),
 }
 
 enum WorkerMsg {
@@ -246,6 +283,10 @@ pub struct AppState {
     pub right_panel: RightPanelTab,
     pub left_sidebar_open: bool,
     pub right_sidebar_open: bool,
+    pub left_sidebar_width: f32,
+    pub right_sidebar_width: f32,
+    pub split_ratio: f32,
+    pub persist_session: bool,
     pub dark: bool,
     pub locale: Locale,
     pub save_status: SaveStatus,
@@ -257,6 +298,7 @@ pub struct AppState {
     pub gs_seq: u64,
     pub qs_results: Vec<QuickSwitchItem>,
     pub gs_results: Vec<SearchHit>,
+    pub images: Arc<rune::image::ImageCache>,
     worker_tx: Sender<WorkerCmd>,
     worker_rx: Receiver<WorkerMsg>,
     msg_tx: Sender<WorkerMsg>,
@@ -289,6 +331,15 @@ impl AppState {
                             let _ = msg_tx_save.send(WorkerMsg::Saved { id, result });
                             wake_ui(&waker_for_save);
                         }
+                        WorkerCmd::SaveSession {
+                            vault_root,
+                            session,
+                        } => {
+                            let _ = save_vault_session(&vault_root, &session);
+                        }
+                        WorkerCmd::SaveAppConfig(cfg) => {
+                            save_app_config(&cfg);
+                        }
                     }
                 }
             })
@@ -302,6 +353,11 @@ impl AppState {
                 run_index_worker(index_cmd_rx, index_msg_tx, waker_for_index);
             })
             .ok();
+
+        let waker_for_images = Arc::clone(&waker_slot);
+        let images = Arc::new(rune::image::ImageCache::new(Arc::new(move || {
+            wake_ui(&waker_for_images);
+        })));
 
         let mut state = Self {
             vault: None,
@@ -322,6 +378,10 @@ impl AppState {
             right_panel: RightPanelTab::Outline,
             left_sidebar_open: true,
             right_sidebar_open: true,
+            left_sidebar_width: DEFAULT_LEFT_WIDTH,
+            right_sidebar_width: DEFAULT_RIGHT_WIDTH,
+            split_ratio: DEFAULT_SPLIT_RATIO,
+            persist_session: !is_headless_run(),
             dark: true,
             locale: Locale::En,
             save_status: SaveStatus::Saved,
@@ -333,6 +393,7 @@ impl AppState {
             gs_seq: 0,
             qs_results: Vec::new(),
             gs_results: Vec::new(),
+            images,
             worker_tx: cmd_tx,
             worker_rx: msg_rx,
             msg_tx,
@@ -402,28 +463,100 @@ impl AppState {
 
         self.vault = Some(vault.clone());
 
-        // Open a compelling default landing note if present
-        let preferred = [
-            "projects/Grimr Architecture.md",
-            "Welcome.md",
-            "README.md",
-        ];
-        let mut opened = false;
-        for candidate in preferred {
-            let id = NoteId(candidate.into());
-            if self.open_note(&id) {
-                opened = true;
-                break;
+        let mut restored_tabs = false;
+        if self.persist_session {
+            if let Some(sess) = load_vault_session(vault.root()) {
+                self.dark = sess.dark;
+                self.locale = if sess.locale == "pt-br" {
+                    Locale::PtBr
+                } else {
+                    Locale::En
+                };
+                self.editor_mode = match sess.editor_mode.as_str() {
+                    "source" => EditorMode::Source,
+                    "reading" => EditorMode::Reading,
+                    _ => EditorMode::Split,
+                };
+                self.left_sidebar_open = sess.left_sidebar_open;
+                self.right_sidebar_open = sess.right_sidebar_open;
+                self.left_sidebar_width = sess.left_sidebar_width;
+                self.right_sidebar_width = sess.right_sidebar_width;
+                self.split_ratio = sess.split_ratio;
+                self.collapsed_folders = sess.collapsed_folders.into_iter().collect();
+
+                for tab_id in sess.open_tabs {
+                    let _ = self.open_note_internal(&NoteId(tab_id), false);
+                }
+                if !self.tabs.is_empty() {
+                    self.active_tab = sess.active_tab.min(self.tabs.len() - 1);
+                    restored_tabs = true;
+                }
             }
+            let _ = self.worker_tx.send(WorkerCmd::SaveAppConfig(AppConfig {
+                last_vault: Some(vault.root().to_string_lossy().into_owned()),
+            }));
         }
-        if !opened {
-            if let Some(first) = self.indexed_note_ids.first().cloned() {
-                self.open_note(&first);
+
+        if !restored_tabs {
+            // Open a compelling default landing note if present
+            let preferred = [
+                "projects/Grimr Architecture.md",
+                "Welcome.md",
+                "README.md",
+            ];
+            let mut opened = false;
+            for candidate in preferred {
+                let id = NoteId(candidate.into());
+                if self.open_note_internal(&id, false) {
+                    opened = true;
+                    break;
+                }
+            }
+            if !opened {
+                if let Some(first) = self.indexed_note_ids.first().cloned() {
+                    let _ = self.open_note_internal(&first, false);
+                }
             }
         }
 
         let active_id = self.active_tab().map(|t| t.id.clone());
         let _ = self.index_tx.send(IndexCmd::OpenVault { vault, active_id });
+        self.persist_session_now();
+    }
+
+    pub fn snapshot_session(&self) -> VaultSession {
+        VaultSession {
+            open_tabs: self.tabs.iter().map(|t| t.id.0.clone()).collect(),
+            active_tab: self.active_tab,
+            editor_mode: match self.editor_mode {
+                EditorMode::Source => "source".into(),
+                EditorMode::Split => "split".into(),
+                EditorMode::Reading => "reading".into(),
+            },
+            dark: self.dark,
+            locale: match self.locale {
+                Locale::En => "en".into(),
+                Locale::PtBr => "pt-br".into(),
+            },
+            left_sidebar_open: self.left_sidebar_open,
+            right_sidebar_open: self.right_sidebar_open,
+            left_sidebar_width: self.left_sidebar_width,
+            right_sidebar_width: self.right_sidebar_width,
+            split_ratio: self.split_ratio,
+            collapsed_folders: self.collapsed_folders.iter().cloned().collect(),
+        }
+    }
+
+    pub fn persist_session_now(&self) {
+        if !self.persist_session {
+            return;
+        }
+        if let Some(vault) = self.vault.as_ref() {
+            let _ = self.worker_tx.send(WorkerCmd::SaveSession {
+                vault_root: vault.root().to_path_buf(),
+                session: self.snapshot_session(),
+            });
+        }
     }
 
     pub fn active_tab(&self) -> Option<&TabState> {
@@ -431,11 +564,18 @@ impl AppState {
     }
 
     pub fn open_note(&mut self, id: &NoteId) -> bool {
+        self.open_note_internal(id, true)
+    }
+
+    fn open_note_internal(&mut self, id: &NoteId, persist: bool) -> bool {
         if let Some(idx) = self.tabs.iter().position(|t| &t.id == id) {
             self.active_tab = idx;
             self.exit_graph_view();
             if !self.backlinks_cache.contains_key(id) {
                 let _ = self.index_tx.send(IndexCmd::RequestBacklinks { id: id.clone() });
+            }
+            if persist {
+                self.persist_session_now();
             }
             return true;
         }
@@ -451,6 +591,9 @@ impl AppState {
         self.exit_graph_view();
         if !self.backlinks_cache.contains_key(id) {
             let _ = self.index_tx.send(IndexCmd::RequestBacklinks { id: id.clone() });
+        }
+        if persist {
+            self.persist_session_now();
         }
         true
     }
@@ -547,6 +690,7 @@ impl AppState {
         if !self.collapsed_folders.remove(rel_path) {
             self.collapsed_folders.insert(rel_path.to_string());
         }
+        self.persist_session_now();
     }
 
     pub fn mark_active_dirty(&mut self, tx: &mut Tx) {
@@ -725,6 +869,250 @@ impl AppState {
         self.gs_results.clear();
     }
 
+    pub fn open_rename_note(&mut self) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let initial = tab.id.0.clone();
+        self.overlay = ActiveOverlay::RenameNote;
+        self.overlay_query = TextEdit::new(&initial);
+        self.overlay_selected = 0;
+    }
+
+    pub fn open_new_folder(&mut self) {
+        if self.vault.is_none() {
+            return;
+        }
+        self.overlay = ActiveOverlay::NewFolder;
+        self.overlay_query = TextEdit::new("");
+        self.overlay_selected = 0;
+    }
+
+    pub fn open_delete_note(&mut self) {
+        if self.active_tab().is_none() {
+            return;
+        }
+        self.overlay = ActiveOverlay::DeleteNote;
+        self.overlay_query = TextEdit::new("");
+        self.overlay_selected = 0;
+    }
+
+    pub fn submit_rename_note(&mut self) {
+        let Some(vault) = self.vault.clone() else {
+            self.close_overlay();
+            return;
+        };
+        let Some(old_id) = self.active_tab().map(|t| t.id.clone()) else {
+            self.close_overlay();
+            return;
+        };
+        let new_rel = self.overlay_query.text.trim().to_string();
+        if new_rel.is_empty() {
+            return;
+        }
+        let active_idx = self.active_tab;
+        self.flush_tab_now(active_idx);
+
+        match vault.rename_note_and_update_links(&old_id, &new_rel) {
+            Ok((new_id, updated_links)) => {
+                if let Some(tab) = self.tabs.get_mut(active_idx) {
+                    tab.id = new_id.clone();
+                    tab.reparse(&vault);
+                }
+                for tab in &mut self.tabs {
+                    if !tab.dirty {
+                        if let Ok(raw) = vault.read_note_raw(&tab.id) {
+                            if raw != tab.editor.text {
+                                tab.editor = TextEdit::new(&raw);
+                                tab.editor.set_caret(0);
+                                tab.reparse(&vault);
+                            }
+                        }
+                    }
+                }
+                self.tree = vault.scan_tree().unwrap_or_default();
+                self.indexed_note_ids.clear();
+                collect_md_from_tree(&self.tree, &mut self.indexed_note_ids);
+                self.total_notes = self.indexed_note_ids.len();
+                self.backlinks_cache.clear();
+                self.close_overlay();
+                self.save_status = SaveStatus::Info(format!(
+                    "Renamed -> {} ({updated_links} links updated)",
+                    new_id.file_name()
+                ));
+                let _ = self.index_tx.send(IndexCmd::OpenVault {
+                    vault,
+                    active_id: Some(new_id),
+                });
+                self.persist_session_now();
+            }
+            Err(err) => {
+                self.save_status = SaveStatus::Error(err.to_string());
+            }
+        }
+    }
+
+    pub fn submit_new_folder(&mut self) {
+        let Some(vault) = self.vault.clone() else {
+            self.close_overlay();
+            return;
+        };
+        let rel = self.overlay_query.text.trim().to_string();
+        if rel.is_empty() {
+            return;
+        }
+        match vault.create_folder(&rel) {
+            Ok(created) => {
+                self.tree = vault.scan_tree().unwrap_or_default();
+                self.close_overlay();
+                self.save_status = SaveStatus::Info(format!("Created folder {created}"));
+            }
+            Err(err) => {
+                self.save_status = SaveStatus::Error(err.to_string());
+            }
+        }
+    }
+
+    pub fn confirm_delete_active_note(&mut self) {
+        let Some(vault) = self.vault.clone() else {
+            self.close_overlay();
+            return;
+        };
+        let Some(id) = self.active_tab().map(|t| t.id.clone()) else {
+            self.close_overlay();
+            return;
+        };
+        match vault.delete_note(&id) {
+            Ok(()) => {
+                let idx = self.active_tab;
+                self.tabs.remove(idx);
+                if self.tabs.is_empty() {
+                    self.active_tab = 0;
+                } else if self.active_tab >= self.tabs.len() {
+                    self.active_tab = self.tabs.len() - 1;
+                }
+                self.tree = vault.scan_tree().unwrap_or_default();
+                self.indexed_note_ids.clear();
+                collect_md_from_tree(&self.tree, &mut self.indexed_note_ids);
+                self.total_notes = self.indexed_note_ids.len();
+                self.backlinks_cache.clear();
+                self.close_overlay();
+                self.save_status = SaveStatus::Info(format!("Deleted {}", id.file_name()));
+                let active_id = self.active_tab().map(|t| t.id.clone());
+                let _ = self.index_tx.send(IndexCmd::OpenVault { vault, active_id });
+                self.persist_session_now();
+            }
+            Err(err) => {
+                self.save_status = SaveStatus::Error(err.to_string());
+            }
+        }
+    }
+
+    pub fn jump_to_heading(&mut self, byte_offset: usize) {
+        if self.editor_mode == EditorMode::Reading {
+            self.editor_mode = EditorMode::Split;
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let clamped = byte_offset.min(tab.editor.text.len());
+            tab.editor.set_caret(clamped);
+            tab.editor.focused = true;
+        }
+    }
+
+    pub fn active_completion(&self) -> Option<(CompletionTrigger, Vec<CompletionItem>)> {
+        let tab = self.active_tab()?;
+        if tab.is_canvas || self.editor_mode == EditorMode::Reading {
+            return None;
+        }
+        let trigger = detect_inline_completion(&tab.editor.text, tab.editor.focus)?;
+        let q = trigger.query.to_ascii_lowercase();
+        let mut items = Vec::new();
+        match trigger.kind {
+            CompletionKind::Wikilink => {
+                for id in &self.indexed_note_ids {
+                    let stem = id.title_from_filename();
+                    let full = id.as_str().trim_end_matches(".md");
+                    if q.is_empty()
+                        || stem.to_ascii_lowercase().contains(&q)
+                        || full.to_ascii_lowercase().contains(&q)
+                    {
+                        items.push(CompletionItem {
+                            label: stem.clone(),
+                            detail: id.0.clone(),
+                            insert_text: format!("[[{stem}]]"),
+                        });
+                        if items.len() >= 6 {
+                            break;
+                        }
+                    }
+                }
+            }
+            CompletionKind::Tag => {
+                let mut seen = HashSet::new();
+                for tg in &tab.parsed.tags {
+                    if seen.insert(tg.clone())
+                        && (q.is_empty() || tg.to_ascii_lowercase().contains(&q))
+                    {
+                        items.push(CompletionItem {
+                            label: format!("#{tg}"),
+                            detail: "tag".into(),
+                            insert_text: format!("#{tg} "),
+                        });
+                    }
+                }
+                for node in &self.graph_snapshot.nodes {
+                    for tg in &node.tags {
+                        if seen.insert(tg.clone())
+                            && (q.is_empty() || tg.to_ascii_lowercase().contains(&q))
+                        {
+                            items.push(CompletionItem {
+                                label: format!("#{tg}"),
+                                detail: "vault tag".into(),
+                                insert_text: format!("#{tg} "),
+                            });
+                            if items.len() >= 6 {
+                                break;
+                            }
+                        }
+                    }
+                    if items.len() >= 6 {
+                        break;
+                    }
+                }
+                items.truncate(6);
+            }
+        }
+        if items.is_empty() {
+            None
+        } else {
+            Some((trigger, items))
+        }
+    }
+
+    pub fn apply_completion(&mut self, index: usize, tx: &mut Tx) -> bool {
+        let Some((trigger, items)) = self.active_completion() else {
+            return false;
+        };
+        let Some(item) = items.get(index) else {
+            return false;
+        };
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return false;
+        };
+        let start = trigger.replace_start.min(tab.editor.text.len());
+        let end = trigger.replace_end.min(tab.editor.text.len());
+        let mut next = String::with_capacity(tab.editor.text.len() + item.insert_text.len());
+        next.push_str(&tab.editor.text[..start]);
+        next.push_str(&item.insert_text);
+        next.push_str(&tab.editor.text[end..]);
+        let new_caret = start + item.insert_text.len();
+        tab.editor.text = next;
+        tab.editor.set_caret(new_caret);
+        tab.editor.focused = true;
+        self.mark_active_dirty(tx);
+        true
+    }
+
     pub fn close_overlay(&mut self) {
         self.overlay = ActiveOverlay::None;
         self.overlay_selected = 0;
@@ -733,7 +1121,10 @@ impl AppState {
     pub fn overlay_on_query_change(&mut self) {
         self.overlay_selected = 0;
         match self.overlay {
-            ActiveOverlay::None => {}
+            ActiveOverlay::None
+            | ActiveOverlay::RenameNote
+            | ActiveOverlay::NewFolder
+            | ActiveOverlay::DeleteNote => {}
             ActiveOverlay::QuickSwitcher => self.dispatch_quick_switch_query(),
             ActiveOverlay::CommandPalette => self.clamp_overlay_selection(),
             ActiveOverlay::GlobalSearch => self.dispatch_global_search_query(),
@@ -787,6 +1178,9 @@ impl AppState {
             PaletteCommand { id: CommandId::ToggleGraph, label: tr.cmd_toggle_graph, shortcut: "Ctrl+G" },
             PaletteCommand { id: CommandId::ToggleGraphFocus, label: tr.cmd_toggle_graph_focus, shortcut: "F11" },
             PaletteCommand { id: CommandId::NewNote, label: tr.cmd_new_note, shortcut: "Ctrl+N" },
+            PaletteCommand { id: CommandId::NewFolder, label: tr.cmd_new_folder, shortcut: "" },
+            PaletteCommand { id: CommandId::RenameNote, label: tr.cmd_rename_note, shortcut: "F2" },
+            PaletteCommand { id: CommandId::DeleteNote, label: tr.cmd_delete_note, shortcut: "" },
             PaletteCommand { id: CommandId::SaveNote, label: tr.cmd_save_note, shortcut: "Ctrl+S" },
             PaletteCommand { id: CommandId::ToggleTheme, label: tr.cmd_toggle_theme, shortcut: "Ctrl+Shift+T" },
             PaletteCommand { id: CommandId::ToggleLocale, label: tr.cmd_toggle_locale, shortcut: "" },
@@ -811,7 +1205,10 @@ impl AppState {
 
     pub fn overlay_item_count(&self) -> usize {
         match self.overlay {
-            ActiveOverlay::None => 0,
+            ActiveOverlay::None
+            | ActiveOverlay::RenameNote
+            | ActiveOverlay::NewFolder
+            | ActiveOverlay::DeleteNote => 0,
             ActiveOverlay::QuickSwitcher => {
                 self.qs_results.len() + usize::from(self.quick_switcher_create_target().is_some())
             }
@@ -870,6 +1267,9 @@ impl AppState {
                     self.open_note(&hit.id);
                 }
             }
+            ActiveOverlay::RenameNote => self.submit_rename_note(),
+            ActiveOverlay::NewFolder => self.submit_new_folder(),
+            ActiveOverlay::DeleteNote => self.confirm_delete_active_note(),
         }
     }
 
@@ -889,6 +1289,9 @@ impl AppState {
                 self.close_overlay();
                 self.create_new_note();
             }
+            CommandId::NewFolder => self.open_new_folder(),
+            CommandId::RenameNote => self.open_rename_note(),
+            CommandId::DeleteNote => self.open_delete_note(),
             CommandId::SaveNote => {
                 self.close_overlay();
                 self.save_active_now();
@@ -896,33 +1299,40 @@ impl AppState {
             CommandId::ToggleTheme => {
                 self.close_overlay();
                 self.dark = !self.dark;
+                self.persist_session_now();
             }
             CommandId::ToggleLocale => {
                 self.close_overlay();
                 self.locale = self.locale.toggle();
+                self.persist_session_now();
             }
             CommandId::ToggleSidebar => {
                 self.close_overlay();
                 self.left_sidebar_open = !self.left_sidebar_open;
+                self.persist_session_now();
             }
             CommandId::ToggleInspector => {
                 self.close_overlay();
                 self.right_sidebar_open = !self.right_sidebar_open;
+                self.persist_session_now();
             }
             CommandId::ModeSource => {
                 self.close_overlay();
                 self.exit_graph_view();
                 self.editor_mode = EditorMode::Source;
+                self.persist_session_now();
             }
             CommandId::ModeSplit => {
                 self.close_overlay();
                 self.exit_graph_view();
                 self.editor_mode = EditorMode::Split;
+                self.persist_session_now();
             }
             CommandId::ModeReading => {
                 self.close_overlay();
                 self.exit_graph_view();
                 self.editor_mode = EditorMode::Reading;
+                self.persist_session_now();
             }
             CommandId::OpenVault => {
                 self.close_overlay();
@@ -1268,6 +1678,18 @@ fn run_index_worker(
     }
 }
 
+fn is_headless_run() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    std::env::args().any(|a| {
+        matches!(
+            a.as_str(),
+            "--snap" | "--scene" | "--tree" | "--script" | "--headless" | "--list-scenes"
+        )
+    })
+}
+
 fn resolve_initial_vault_path() -> Option<PathBuf> {
     let args = rune::extra_args();
     let mut iter = args.iter();
@@ -1278,6 +1700,16 @@ fn resolve_initial_vault_path() -> Option<PathBuf> {
             }
         } else if let Some(rest) = arg.strip_prefix("--vault=") {
             return Some(PathBuf::from(rest));
+        }
+    }
+
+    // Restore last opened vault in interactive sessions
+    if !is_headless_run() {
+        if let Some(last) = load_app_config().last_vault {
+            let p = PathBuf::from(last);
+            if p.is_dir() {
+                return Some(p);
+            }
         }
     }
 
@@ -1294,10 +1726,75 @@ fn count_words(s: &str) -> usize {
     body.split_whitespace().count()
 }
 
-/// Converts Obsidian `[[wikilinks]]` outside code fences into standard Markdown links
-/// pointing to `grimr-note://<target>` so `rune_kit::Markdown::on_link` makes them clickable,
-/// and strips YAML frontmatter (rendered cleanly in our Properties header bar).
+/// Detects an active inline `[[wikilink` or `#tag` completion token immediately before `caret`.
+pub fn detect_inline_completion(text: &str, caret: usize) -> Option<CompletionTrigger> {
+    let end = caret.min(text.len());
+    if !text.is_char_boundary(end) {
+        return None;
+    }
+    let line_start = text[..end].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let prefix = &text[line_start..end];
+
+    // Check open `[[...` without closing `]]`
+    if let Some(open_rel) = prefix.rfind("[[") {
+        let after = &prefix[open_rel + 2..];
+        if !after.contains("]]") && !after.contains('\n') && !after.contains('`') {
+            return Some(CompletionTrigger {
+                kind: CompletionKind::Wikilink,
+                replace_start: line_start + open_rel,
+                replace_end: end,
+                query: after.to_string(),
+            });
+        }
+    }
+
+    // Check `#tag` right before caret preceded by whitespace or start of line
+    if let Some(hash_rel) = prefix.rfind('#') {
+        let prev_ok = hash_rel == 0
+            || prefix[..hash_rel]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | ','));
+        let after = &prefix[hash_rel + 1..];
+        if prev_ok
+            && !after.is_empty()
+            && after
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
+        {
+            return Some(CompletionTrigger {
+                kind: CompletionKind::Tag,
+                replace_start: line_start + hash_rel,
+                replace_end: end,
+                query: after.to_string(),
+            });
+        }
+    }
+
+    None
+}
+
+pub fn is_image_asset_name(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    matches!(
+        lower.rsplit('.').next(),
+        Some("jxl" | "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif" | "bmp" | "ico")
+    )
+}
+
+/// Converts Obsidian `[[wikilinks]]`, `![[images]]`, `![[Note#Section]]` transclusions,
+/// and Callouts outside code fences into Markdown ready for `rune_kit::Markdown`.
+#[cfg(test)]
 pub fn prepare_preview_markdown(raw: &str) -> String {
+    prepare_preview_markdown_with_vault(raw, None, &[], 0)
+}
+
+pub fn prepare_preview_markdown_with_vault(
+    raw: &str,
+    vault: Option<&Vault>,
+    note_ids: &[NoteId],
+    depth: u8,
+) -> String {
     let (_, body, _) = split_frontmatter(raw);
     let mut out = String::with_capacity(body.len() + 64);
     let mut in_fence = false;
@@ -1313,7 +1810,7 @@ pub fn prepare_preview_markdown(raw: &str) -> String {
             out.push_str(line);
             continue;
         }
-        // Rewrite Obsidian callout header `> [!tip] Title` into bold label inside blockquote
+        // Rewrite Obsidian callout header `> [!tip] Title` into `[TIP]` marker for `quote_frame`
         if let Some(rest) = trimmed.strip_prefix("> [!") {
             if let Some(close) = rest.find(']') {
                 let kind = rest[..close].to_ascii_uppercase();
@@ -1326,6 +1823,47 @@ pub fn prepare_preview_markdown(raw: &str) -> String {
                 continue;
             }
         }
+
+        // Handle standalone note transclusion `![[Target#Heading]]`
+        if depth < 2 {
+            let clean_line = trimmed.trim_end_matches(&['\r', '\n'][..]);
+            if let Some(inner) = clean_line.strip_prefix("![[").and_then(|s| s.strip_suffix("]]")) {
+                let target_part = inner.split('|').next().unwrap_or(inner).trim();
+                if !is_image_asset_name(target_part) {
+                    if let Some(v) = vault {
+                        let (note_target, heading_opt) = match target_part.split_once('#') {
+                            Some((n, h)) => (n.trim(), Some(h.trim())),
+                            None => (target_part, None),
+                        };
+                        let normalized = normalize_wikilink_target(note_target);
+                        if let Some(resolved) = resolve_wikilink(&normalized, note_ids) {
+                            if let Ok(embedded_raw) = v.read_note_raw(&resolved) {
+                                if let Some(section) = extract_heading_section(&embedded_raw, heading_opt) {
+                                    let encoded = target_part.replace(' ', "%20");
+                                    let rendered_sub = prepare_preview_markdown_with_vault(
+                                        &section,
+                                        Some(v),
+                                        note_ids,
+                                        depth + 1,
+                                    );
+                                    out.push_str(&format!(
+                                        "\n> **[EMBED] [{target_part}](grimr-note://{encoded})**\n>\n"
+                                    ));
+                                    for sub_line in rendered_sub.lines() {
+                                        out.push_str("> ");
+                                        out.push_str(sub_line);
+                                        out.push('\n');
+                                    }
+                                    out.push('\n');
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         out.push_str(&rewrite_wikilinks_in_line(line));
     }
 
@@ -1362,7 +1900,9 @@ fn rewrite_wikilinks_in_line(line: &str) -> String {
                         };
                         let display = alias.unwrap_or(target_part);
                         let encoded = target_part.replace(' ', "%20");
-                        if is_embed {
+                        if is_embed && is_image_asset_name(target_part) {
+                            out.push_str(&format!("![{display}](grimr-asset://{encoded})"));
+                        } else if is_embed {
                             out.push_str(&format!("[↗ {display}](grimr-note://{encoded})"));
                         } else {
                             out.push_str(&format!("[{display}](grimr-note://{encoded})"));
@@ -1403,11 +1943,31 @@ mod tests {
 
     #[test]
     fn rewrites_wikilinks_for_preview_and_skips_code_blocks() {
-        let md = "---\ntitle: X\n---\n\nSee [[Target|Alias]] and `[[Code]]`.\n```rust\n// [[Fence]]\n```\n";
+        let md = "---\ntitle: X\n---\n\nSee [[Target|Alias]], ![[hero.jxl]], and `[[Code]]`.\n```rust\n// [[Fence]]\n```\n";
         let rendered = prepare_preview_markdown(md);
         assert!(rendered.contains("[Alias](grimr-note://Target)"));
+        assert!(rendered.contains("![hero.jxl](grimr-asset://hero.jxl)"));
         assert!(rendered.contains("`[[Code]]`"));
         assert!(rendered.contains("// [[Fence]]"));
         assert!(!rendered.contains("title: X"));
+    }
+
+    #[test]
+    fn detects_inline_wikilink_and_tag_completion_triggers() {
+        let t1 = "See [[Grim";
+        let c1 = detect_inline_completion(t1, t1.len()).expect("wikilink trigger");
+        assert_eq!(c1.kind, CompletionKind::Wikilink);
+        assert_eq!(c1.query, "Grim");
+        assert_eq!(c1.replace_start, 4);
+
+        let t2 = "Tag #ru";
+        let c2 = detect_inline_completion(t2, t2.len()).expect("tag trigger");
+        assert_eq!(c2.kind, CompletionKind::Tag);
+        assert_eq!(c2.query, "ru");
+        assert_eq!(c2.replace_start, 4);
+
+        // Closed wikilink should not trigger
+        let t3 = "Done [[Grimr]] ";
+        assert!(detect_inline_completion(t3, t3.len()).is_none());
     }
 }
