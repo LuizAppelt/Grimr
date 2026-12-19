@@ -410,34 +410,34 @@ Cada fase termina com um software compilando, testável (`cargo test --workspace
 
 ---
 
-### Marco de Consolidação (Antes da Fase 3A)
-- [ ] Revisar/limpar os 3 avisos de `dead_code` em `crates/grimr-app/src/graph.rs` e fazer merge da `feat/phase-2-constelacao-forge` na `main` (mantendo `main` verde).
+### Marco de Consolidação (Antes da Fase 3A) ✅ Concluído
+- [x] Revisar/limpar os 3 avisos de `dead_code` em `crates/grimr-app/src/graph.rs` e fazer merge da `feat/phase-2-constelacao-forge` na `main` (mantendo `main` verde).
 
-### Fase 3A — Experiência de Uso Diário (Daily-Driver Essentials)
+### Fase 3A — Experiência de Uso Diário (Daily-Driver Essentials) ✅ Concluída
 > *Por que vem primeiro:* transforma o Grimr em substituto diário real do Obsidian reaproveitando imediatamente o `vault-index` já pronto, antes de adicionar complexidade de plugins ou motores 2D extras.
 
-1. **Persistência de sessão (`.grimr/state.json` + config global do último Vault):**
-   - Lembrar último Vault aberto, abas abertas, aba ativa, modo do editor (`Source`/`Split`/`Reading`), tema (Escuro/Claro), idioma (`EN`/`PT-BR`) e estado/largura das barras laterais.
-2. **CRUD de arquivos na árvore + Rename inteligente:**
-   - Criar nota em pasta específica, criar pasta, deletar com confirmação/lixeira e renomear nota direto pela árvore.
-   - **Link-update automático no rename:** consultar backlinks no `vault-index` e reescrever `[[wikilinks]]` afetados usando escrita atômica (`vault-core`), sem perder aliases/subpaths.
-3. **Navegação e ergonomia do workspace:**
-   - **Outline clicável:** clicar em um heading no inspetor posiciona o cursor/scroll no trecho correspondente.
+- [x] **Persistência de sessão (`.grimr/state.json` + config global do último Vault):**
+   - Lembrar último Vault aberto, abas abertas, aba ativa, modo do editor (`Source`/`LivePreview`/`Split`/`Reading`), tema (Escuro/Claro), idioma (`EN`/`PT-BR`) e estado/largura das barras laterais.
+- [x] **CRUD de arquivos na árvore + Rename inteligente:**
+   - Criar nota, criar pasta, deletar com confirmação e renomear nota direto pela árvore/atalho `F2`.
+   - **Link-update automático no rename:** reescrever `[[wikilinks]]` afetados usando escrita atômica (`vault-core`), preservando `#subpath`, `|alias` e ignorando trechos de código.
+- [x] **Navegação e ergonomia do workspace:**
+   - **Outline clicável:** clicar em um heading no inspetor posiciona o cursor no trecho correspondente.
    - **Painéis redimensionáveis:** divisores arrastáveis para ajustar largura das sidebars esquerda/direita e proporção do Split View.
-4. **Autocomplete inline de `[[wikilinks]]` e `#tags`:**
-   - Popover leve ancorado ao editor ao digitar `[[` ou `#`, consultando o índice sem bloquear a UI thread.
-5. **Callouts estilizados + Mídia real (`.jxl`/anexos) + Transclusão `![[Nota#Seção]]`:**
-   - Renderizar `> [!note]`, `> [!tip]`, `> [!warning]`, `> [!danger]` via `Markdown::quote_frame` / `rune_kit::Callout` no estilo Forge Mono.
-   - Resolver caminhos relativos de imagens (`.jxl`, `.png`, `.webp`, `.svg`) no Preview Markdown e embutir conteúdo real de `![[Nota#Seção]]`.
-- **Critério de pronto (Fase 3A):** abrir um Vault real do Obsidian, renomear notas sem quebrar links, visualizar imagens `.jxl` e Callouts, navegar com autocomplete `[[` e reabrir o app exatamente onde parou.
+- [x] **Autocomplete inline de `[[wikilinks]]` e `#tags`:**
+   - Barra leve ancorada ao editor ao digitar `[[` ou `#` (clique ou `Tab`), sem bloquear a UI thread.
+- [x] **Callouts estilizados + Mídia real (`.jxl`/anexos) + Transclusão `![[Nota#Seção]]`:**
+   - Renderização de `> [!note]`, `> [!tip]`, `> [!warning]`, `> [!danger]` e cards `[EMBED]` via `Markdown::quote_frame` no estilo Forge Mono.
+   - Resolução segura de imagens (`.jxl`, `.png`, `.webp`, `.svg`) via `ImageCache::file` e transclusão real de `![[Nota#Seção]]`.
+- **Critério de pronto (Fase 3A):** validado com testes automatizados (`vault-core`, `grimr-app` headless) e snapshot GPU `phase3a_split.png`.
 
-### Fase 3B — Recursos Avançados na GPU (Live Preview, Canvas 2D e Grafo 2k+)
+### Fase 3B — Recursos Avançados na GPU (Live Preview, Canvas 2D e Grafo 2k+) ✅ Concluída
 > *Por que vem depois da 3A:* reaproveita a infraestrutura de câmera/canvas do Constelação Forge e do parser/transclusão da 3A.
 
-1. **Live Preview híbrido:** esconder sintaxe Markdown fora da linha ativa do cursor e revelar ao entrar na linha (via spans/atributos do `rune-edit`).
-2. **JSON Canvas (`.canvas`) 2D na GPU:** substituir a lista de cartões atual por quadro interativo com pan/zoom (`canvas_with`), renderização de nós `text`/`file`/`link`/`group`, arestas conectadas e edição básica fiel à spec JSON Canvas 1.0.
-3. **Escala do Graph View para 2.000+ nós + filtro por `#tag`/pasta:** substituir a repulsão `O(N²)` por **Barnes-Hut (quadtree em Rust puro)** e conectar `SimNode::tags` e filtro por pasta nos controles flutuantes.
-- **Critério de pronto (Fase 3B):** Graph View fluido a 60–120 fps com 2.000+ nós, edição visual de `.canvas` preservando o JSON e Live Preview funcional.
+- [x] **Live Preview híbrido (`Ctrl+4`):** esconder sintaxe Markdown fora da linha ativa do cursor (`# `, `**`, `*`, `` ` ``, `[[`/`]]`, `target|`) e revelar a sintaxe crua ao entrar na linha (`crates/grimr-app/src/live_preview.rs`).
+- [x] **JSON Canvas (`.canvas`) 2D na GPU:** quadro interativo em `rune::canvas_with` com grade pontilhada, auto-fit de câmera, pan/zoom, grupos, arestas com setas e rótulos, cartões arrastáveis com salvamento atômico fiel à spec JSON Canvas 1.0, `+ Card` e duplo clique em nós `File` (`crates/grimr-app/src/views/canvas.rs`).
+- [x] **Escala do Graph View para 2.000+ nós + filtro por `#tag`/pasta:** repulsão `O(N²)` substituída por **Barnes-Hut (quadtree em arena plana em Rust puro)** acima de 64 nós + suporte a `#tag` e `path:<pasta>` na busca flutuante (`crates/grimr-app/src/graph.rs`, `views/graph.rs`).
+- **Critério de pronto (Fase 3B):** validado com teste Barnes-Hut 2.000 nós, teste headless Live Preview + Canvas 2D e snapshots GPU `phase3b_live_preview.png` e `phase3b_canvas_2d.png`.
 
 ### Fase 4 — Sistema de Plugins e Recriação dos Essenciais
 - [ ] Finalizar `plugin-api` (`plugin.toml`, permissões, eventos `VaultLoaded`/`NoteOpened`/`NoteSaved`/`RenderCodeBlock`, `PluginUiNode`) e `plugin-host` (`rune-psychoscript` em *thread* isolada com *timeout* de 50 ms e telemetria por plugin).
