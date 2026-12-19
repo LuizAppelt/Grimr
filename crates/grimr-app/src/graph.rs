@@ -263,17 +263,6 @@ impl GraphSimulation {
         }
     }
 
-    pub fn reset_layout(&mut self) {
-        for (i, n) in self.nodes.iter_mut().enumerate() {
-            n.pos = spiral_pos(i);
-            n.vel = [0.0, 0.0];
-            n.pinned = false;
-        }
-        if !self.nodes.is_empty() {
-            self.wake();
-        }
-    }
-
     /// Advances physics by `dt` seconds. Returns `true` if any node moved or is active.
     pub fn step(&mut self, dt: f32, filter: &GraphFilter) -> bool {
         if self.sleeping || self.nodes.is_empty() {
