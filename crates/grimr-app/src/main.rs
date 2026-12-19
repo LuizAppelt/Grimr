@@ -2,6 +2,8 @@
 
 mod graph;
 mod i18n;
+mod live_preview;
+mod session;
 mod state;
 mod theme;
 mod views;
@@ -34,6 +36,10 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
     if ev.is_command('g') {
         s.toggle_graph_view();
+        return true;
+    }
+    if matches!(ev.key, rune::Key::Function(2)) && !s.tabs.is_empty() {
+        s.open_rename_note();
         return true;
     }
     if ev.key == Key::Escape && s.graph_view_open && s.overlay == ActiveOverlay::None {
@@ -73,6 +79,10 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         s.editor_mode = EditorMode::Reading;
         return true;
     }
+    if ev.is_command('4') {
+        s.editor_mode = EditorMode::LivePreview;
+        return true;
+    }
     if ev.is_command('t') && ev.mods.shift {
         s.dark = !s.dark;
         return true;
@@ -108,6 +118,17 @@ fn main() {
             ("pt", scene_pt),
             ("reading", scene_reading),
             ("source", scene_source),
+            ("live", |s| {
+                s.editor_mode = EditorMode::LivePreview;
+                if let Some(tab) = s.tabs.get_mut(s.active_tab) {
+                    let pos = tab.editor.text.find("Grimr separates").unwrap_or(0);
+                    tab.editor.set_caret(pos);
+                }
+            }),
+            ("canvas", |s| {
+                s.open_note(&vault_core::NoteId("boards/roadmap.canvas".into()));
+                s.editor_mode = EditorMode::Reading;
+            }),
             ("graph", |s| s.prepare_graph_scene(false, true)),
             ("graph-light", |s| s.prepare_graph_scene(false, false)),
             ("graph-focus", |s| s.prepare_graph_scene(true, true)),
@@ -448,5 +469,108 @@ mod ui_tests {
         assert!(rt.state.open_graph_node(idx));
         assert!(!rt.state.graph_view_open);
         assert_eq!(rt.state.active_tab().unwrap().id.as_str(), "Welcome.md");
+    }
+
+    #[test]
+    fn headless_phase3a_outline_jump_autocomplete_and_smart_rename() {
+        let dir = std::env::temp_dir().join(format!(
+            "grimr-phase3a-ui-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Alpha.md"),
+            "---\ntitle: Alpha\ntags: [rust]\n---\n\n# Intro\nHello\n\n## Details\nSee [[Beta]]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("Beta.md"), "# Beta\nContent\n").unwrap();
+
+        let mut s = AppState::init_from_args();
+        s.open_vault(&dir);
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(s, views::shell::view, (1320.0, 820.0), env);
+        rt.frame(0.0);
+
+        // 1. Click second heading in Outline -> jumps caret directly to `## Details`
+        let target_offset = rt.state.active_tab().unwrap().parsed.headings[1].byte_offset;
+        click_key(&mut rt, "heading-1");
+        assert_eq!(rt.state.active_tab().unwrap().editor.focus, target_offset);
+
+        // 2. Inline `[[` autocomplete detects match and inserts `[[Beta]]` on click
+        {
+            let tab = &mut rt.state.tabs[rt.state.active_tab];
+            tab.editor.text.push_str("\nRef [[B");
+            let end = tab.editor.text.len();
+            tab.editor.set_caret(end);
+        }
+        // Send real 'e' keystroke to focused editor so Rune commits the updated view
+        rt.key(KeyEvent::from(Key::Text("e".into())));
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "ac-item-0");
+        assert!(rt.state.active_tab().unwrap().editor.text.contains("Ref [[Beta]]"));
+
+        // 3. Smart rename Beta.md -> Gamma.md updates Alpha.md wikilinks atomically
+        rt.state.open_note(&vault_core::NoteId("Beta.md".into()));
+        rt.state.open_rename_note();
+        rt.state.overlay_query = rune::TextEdit::new("Gamma.md");
+        rt.state.submit_rename_note();
+        assert!(dir.join("Gamma.md").is_file());
+        assert!(!dir.join("Beta.md").is_file());
+        let alpha_disk = std::fs::read_to_string(dir.join("Alpha.md")).unwrap();
+        assert!(alpha_disk.contains("[[Gamma]]"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_phase3b_live_preview_and_2d_canvas_editor() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(
+            sample_vault_state(),
+            views::shell::view,
+            (1320.0, 820.0),
+            env,
+        );
+        rt.frame(0.0);
+
+        // 1. Switch to Live Preview mode via topbar button
+        click_key(&mut rt, "mode-live");
+        assert_eq!(rt.state.editor_mode, EditorMode::LivePreview);
+
+        // 2. Open roadmap.canvas -> 2D GPU canvas renders nodes & toolbar
+        click_key(&mut rt, "file:boards/roadmap.canvas");
+        assert!(rt.find("json-canvas-gpu").is_some());
+        assert!(rt.find("canvas-node:n-ui").is_some());
+        let initial_nodes = rt
+            .state
+            .active_tab()
+            .unwrap()
+            .canvas
+            .as_ref()
+            .unwrap()
+            .nodes
+            .len();
+
+        // 3. Click "+ Card" -> adds a new JSON Canvas text node & serializes valid JSON
+        click_key(&mut rt, "canvas-add-node");
+        let tab = rt.state.active_tab().unwrap();
+        let new_nodes = tab.canvas.as_ref().unwrap().nodes.len();
+        assert_eq!(new_nodes, initial_nodes + 1);
+        assert!(vault_core::CanvasDocument::from_json_str(&tab.editor.text).is_ok());
+
+        // 4. Zoom & recenter on 2D canvas
+        click_key(&mut rt, "canvas-zoom-in");
+        assert!(rt.state.canvas_view.camera.zoom > 1.0);
+        click_key(&mut rt, "canvas-recenter");
+        assert!((rt.state.canvas_view.camera.zoom - 1.0).abs() < 1e-4);
     }
 }

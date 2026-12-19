@@ -49,7 +49,7 @@ pub fn right_inspector(s: &AppState, t: &ForgeTheme) -> El {
 
     col()
         .key("right-inspector")
-        .w(240.0)
+        .w(s.right_sidebar_width)
         .h_full()
         .fill(t.right_bg)
         .child(tab_bar)
@@ -73,15 +73,20 @@ fn outline_view(tab: &crate::state::TabState, empty_msg: &str, t: &ForgeTheme) -
     for (idx, h) in tab.parsed.headings.iter().enumerate() {
         let indent = (h.level.saturating_sub(1) as f32) * 10.0;
         let is_top = h.level == 1;
+        let byte_offset = h.byte_offset;
         list = list.child(
             row()
                 .key(format!("heading-{idx}"))
+                .role("button")
+                .label(h.text.clone())
                 .w_full()
                 .px(6.0).py(4.0)
                 .gap(6.0)
                 .center_y()
                 .radius(3.0)
+                .cursor(Cursor::Pointer)
                 .fill(if is_top { t.surface } else { rune::Color::TRANSPARENT })
+                .hover_fill(t.surface_hover)
                 .child(el().w(indent))
                 .child(
                     text(format!("H{}", h.level))
@@ -92,7 +97,8 @@ fn outline_view(tab: &crate::state::TabState, empty_msg: &str, t: &ForgeTheme) -
                     text(h.text.clone())
                         .font(t.ui(11.5, if is_top { 600.0 } else { 400.0 }))
                         .color(if is_top { t.text } else { t.text_muted }),
-                ),
+                )
+                .on_press(move |s: &mut AppState| s.jump_to_heading(byte_offset)),
         );
     }
     list

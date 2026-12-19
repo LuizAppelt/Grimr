@@ -12,6 +12,9 @@ pub use canvas::{CanvasDocument, CanvasEdge, CanvasNode};
 pub use document::{
     CodeBlock, Heading, NoteId, ParsedNote, TaskItem, VaultTreeNode, WikiLink,
 };
-pub use parser::{parse_note, split_frontmatter, toggle_task_at_line};
+pub use parser::{
+    extract_heading_section, parse_note, rewrite_wikilinks_on_rename, split_frontmatter,
+    toggle_task_at_line,
+};
 pub use vault::{Vault, VaultError};
 pub use watcher::{VaultFsEvent, VaultWatcher};

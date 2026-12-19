@@ -60,7 +60,31 @@ pub fn graph_workspace(s: &AppState, t: &ForgeTheme) -> El {
         let node = &g.sim.nodes[idx];
         let is_focus = active_focus == Some(idx);
         let is_neighbor = active_focus.is_some_and(|f| g.sim.is_neighbor(f, idx));
-        let matches_query = !query.is_empty() && node.label.to_ascii_lowercase().contains(&query);
+        let matches_query = !query.is_empty()
+            && if let Some(tag_q) = query.strip_prefix('#') {
+                !tag_q.is_empty()
+                    && node
+                        .tags
+                        .iter()
+                        .any(|tg| tg.to_ascii_lowercase().contains(tag_q))
+            } else if let Some(path_q) = query.strip_prefix("path:") {
+                let pq = path_q.trim();
+                !pq.is_empty()
+                    && node
+                        .note_id
+                        .as_ref()
+                        .is_some_and(|id| id.as_str().to_ascii_lowercase().contains(pq))
+            } else {
+                node.label.to_ascii_lowercase().contains(&query)
+                    || node
+                        .note_id
+                        .as_ref()
+                        .is_some_and(|id| id.as_str().to_ascii_lowercase().contains(&query))
+                    || node
+                        .tags
+                        .iter()
+                        .any(|tg| tg.to_ascii_lowercase().contains(&query))
+            };
         let highlighted = is_focus || is_neighbor || matches_query;
         let has_highlight_context = active_focus.is_some() || !query.is_empty();
         let dimmed = has_highlight_context && !highlighted;

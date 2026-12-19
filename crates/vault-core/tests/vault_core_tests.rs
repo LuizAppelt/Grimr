@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 use vault_core::{
-    CanvasDocument, NoteId, Vault, VaultError, VaultTreeNode, VaultWatcher, parse_note,
-    split_frontmatter, toggle_task_at_line,
+    CanvasDocument, NoteId, Vault, VaultError, VaultTreeNode, VaultWatcher,
+    extract_heading_section, parse_note, rewrite_wikilinks_on_rename, split_frontmatter,
+    toggle_task_at_line,
 };
 
 #[test]
@@ -205,4 +206,66 @@ fn watcher_emits_event_for_markdown_edit_and_ignores_grimr_dir() {
             );
         }
     }
+}
+
+#[test]
+fn rename_note_rewrites_wikilinks_preserving_aliases_subpaths_and_code_blocks() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("projects")).unwrap();
+    fs::write(dir.path().join("projects/Old Name.md"), "# Old Name\nBody\n").unwrap();
+    fs::write(
+        dir.path().join("Index.md"),
+        "\
+See [[Old Name]], [[projects/Old Name#Sec|My Alias]], and ![[Old Name#Intro]].
+Ignore `[[Old Name]]` inline and fenced:
+```md
+[[Old Name]]
+```
+",
+    )
+    .unwrap();
+
+    let vault = Vault::open(dir.path()).unwrap();
+    let (new_id, updated) = vault
+        .rename_note_and_update_links(&NoteId("projects/Old Name.md".into()), "projects/New Name")
+        .unwrap();
+    assert_eq!(new_id, NoteId("projects/New Name.md".into()));
+    assert_eq!(updated, 1);
+    assert!(!dir.path().join("projects/Old Name.md").exists());
+    assert!(dir.path().join("projects/New Name.md").exists());
+
+    let idx_raw = vault.read_note_raw(&NoteId("Index.md".into())).unwrap();
+    assert!(idx_raw.contains("[[New Name]]"));
+    assert!(idx_raw.contains("[[projects/New Name#Sec|My Alias]]"));
+    assert!(idx_raw.contains("![[New Name#Intro]]"));
+    assert!(idx_raw.contains("`[[Old Name]]`"));
+    assert!(idx_raw.contains("```md\n[[Old Name]]\n```"));
+
+    // Create folder + delete note + reject traversal
+    assert_eq!(vault.create_folder("notes/sub").unwrap(), "notes/sub");
+    assert!(dir.path().join("notes/sub").is_dir());
+    vault.delete_note(&new_id).unwrap();
+    assert!(!dir.path().join("projects/New Name.md").exists());
+    assert!(matches!(
+        vault.delete_note(&NoteId("../outside.md".into())),
+        Err(VaultError::PathTraversal(_))
+    ));
+}
+
+#[test]
+fn extracts_heading_section_for_transclusion_and_noop_rewrite() {
+    let md = "---\ntitle: Doc\n---\n# Intro\nHello\n## Architecture\nLine 1\n### Sub\nLine 2\n## Next\nOther\n";
+    let sec = extract_heading_section(md, Some("#Architecture")).expect("section exists");
+    assert!(sec.contains("## Architecture"));
+    assert!(sec.contains("### Sub"));
+    assert!(sec.contains("Line 2"));
+    assert!(!sec.contains("## Next"));
+    assert!(
+        rewrite_wikilinks_on_rename(
+            md,
+            &NoteId("Unrelated.md".into()),
+            &NoteId("Renamed.md".into())
+        )
+        .is_none()
+    );
 }

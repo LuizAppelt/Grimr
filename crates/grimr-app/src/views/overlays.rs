@@ -34,6 +34,24 @@ pub fn render_overlay(s: &AppState, t: &ForgeTheme) -> Option<El> {
             tr.global_search,
             tr.gs_placeholder,
         ),
+        ActiveOverlay::RenameNote => (
+            "overlay-rename-note",
+            "rename-input",
+            tr.rename_title,
+            tr.rename_placeholder,
+        ),
+        ActiveOverlay::NewFolder => (
+            "overlay-new-folder",
+            "new-folder-input",
+            tr.new_folder_title,
+            tr.new_folder_placeholder,
+        ),
+        ActiveOverlay::DeleteNote => (
+            "overlay-delete-note",
+            "delete-confirm-input",
+            tr.delete_title,
+            tr.delete_confirm_hint,
+        ),
     };
 
     let input = TextInput::new(&s.overlay_query)
@@ -99,6 +117,81 @@ pub fn render_overlay(s: &AppState, t: &ForgeTheme) -> Option<El> {
         ActiveOverlay::QuickSwitcher => quick_switcher_list(s, t),
         ActiveOverlay::CommandPalette => command_palette_list(s, t),
         ActiveOverlay::GlobalSearch => global_search_list(s, t),
+        ActiveOverlay::RenameNote => col().w_full().padding(14.0).gap(10.0).child(
+            text(tr.rename_hint)
+                .w_full()
+                .wrap()
+                .font(t.ui(12.0, 400.0))
+                .color(t.text_muted),
+        ),
+        ActiveOverlay::NewFolder => col().w_full().padding(14.0).gap(10.0).child(
+            text(tr.new_folder_hint)
+                .w_full()
+                .wrap()
+                .font(t.ui(12.0, 400.0))
+                .color(t.text_muted),
+        ),
+        ActiveOverlay::DeleteNote => {
+            let target_name = s
+                .active_tab()
+                .map(|tab| tab.id.0.clone())
+                .unwrap_or_default();
+            col()
+                .w_full()
+                .padding(14.0)
+                .gap(12.0)
+                .child(
+                    text(target_name)
+                        .font(t.mono(12.5, 600.0))
+                        .color(t.text),
+                )
+                .child(
+                    text(tr.delete_confirm_hint)
+                        .w_full()
+                        .wrap()
+                        .font(t.ui(12.0, 400.0))
+                        .color(t.text_muted),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(
+                            el().key("btn-confirm-delete")
+                                .role("button")
+                                .label(tr.delete_action)
+                                .px(12.0)
+                                .py(6.0)
+                                .radius(4.0)
+                                .cursor(Cursor::Pointer)
+                                .fill(t.warn.alpha(0.20))
+                                .border(1.0, t.warn)
+                                .child(
+                                    text(tr.delete_action)
+                                        .font(t.mono(11.0, 600.0))
+                                        .color(t.warn),
+                                )
+                                .on_press(|s: &mut AppState| s.confirm_delete_active_note()),
+                        )
+                        .child(
+                            el().key("btn-cancel-delete")
+                                .role("button")
+                                .label(tr.cancel_action)
+                                .px(12.0)
+                                .py(6.0)
+                                .radius(4.0)
+                                .cursor(Cursor::Pointer)
+                                .fill(t.surface)
+                                .hover_fill(t.surface_hover)
+                                .border(1.0, t.border)
+                                .child(
+                                    text(tr.cancel_action)
+                                        .font(t.mono(11.0, 500.0))
+                                        .color(t.text_muted),
+                                )
+                                .on_press(|s: &mut AppState| s.close_overlay()),
+                        ),
+                )
+        }
     };
 
     let panel = col()

@@ -1,4 +1,7 @@
-use rune::{Color, Cursor, Cx, El, FileDialogOptions, Icon, Tx, col, el, icon, row, text};
+use rune::{
+    Color, Cursor, Cx, Drag, DragOutcome, El, FileDialogOptions, Icon, Tx, col, el, icon, row,
+    text,
+};
 
 use crate::i18n::strings;
 use crate::state::{ActiveOverlay, AppState, EditorMode, SaveStatus};
@@ -20,9 +23,22 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .child(el().w(1.0).h_full().fill(t.border));
 
     if s.left_sidebar_open {
+        let left_handle = el()
+            .key("resize-left-sidebar")
+            .w(4.0)
+            .h_full()
+            .cursor(Cursor::ResizeColumn)
+            .fill(t.border)
+            .hover_fill(t.accent.alpha(0.65))
+            .on_drag(|s: &mut AppState, drag: &mut Drag, _| {
+                s.left_sidebar_width = (s.left_sidebar_width + drag.dx).clamp(160.0, 440.0);
+            })
+            .on_drag_end(|s: &mut AppState, _outcome: DragOutcome, _| {
+                s.persist_session_now();
+            });
         body = body
             .child(file_tree::file_tree_sidebar(s, &t))
-            .child(el().w(1.0).h_full().fill(t.border));
+            .child(left_handle);
     }
 
     body = body.child(if s.graph_view_open {
@@ -32,8 +48,21 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     });
 
     if s.right_sidebar_open {
+        let right_handle = el()
+            .key("resize-right-sidebar")
+            .w(4.0)
+            .h_full()
+            .cursor(Cursor::ResizeColumn)
+            .fill(t.border)
+            .hover_fill(t.accent.alpha(0.65))
+            .on_drag(|s: &mut AppState, drag: &mut Drag, _| {
+                s.right_sidebar_width = (s.right_sidebar_width - drag.dx).clamp(180.0, 440.0);
+            })
+            .on_drag_end(|s: &mut AppState, _outcome: DragOutcome, _| {
+                s.persist_session_now();
+            });
         body = body
-            .child(el().w(1.0).h_full().fill(t.border))
+            .child(right_handle)
             .child(inspector::right_inspector(s, &t));
     }
 
@@ -166,6 +195,7 @@ fn top_tab_bar(s: &AppState, t: &ForgeTheme) -> El {
         .fill(t.surface)
         .border(1.0, t.border)
         .child(mode_btn("mode-source", tr.mode_source, EditorMode::Source))
+        .child(mode_btn("mode-live", tr.mode_live, EditorMode::LivePreview))
         .child(mode_btn("mode-split", tr.mode_split, EditorMode::Split))
         .child(mode_btn("mode-reading", tr.mode_reading, EditorMode::Reading));
 
@@ -285,10 +315,12 @@ fn activity_rail(s: &AppState, t: &ForgeTheme) -> El {
                     s.editor_mode == EditorMode::Split,
                     |s, _| {
                         s.editor_mode = match s.editor_mode {
-                            EditorMode::Source => EditorMode::Split,
+                            EditorMode::Source => EditorMode::LivePreview,
+                            EditorMode::LivePreview => EditorMode::Split,
                             EditorMode::Split => EditorMode::Reading,
                             EditorMode::Reading => EditorMode::Source,
                         };
+                        s.persist_session_now();
                     },
                 ))
                 .child(rail_btn(
@@ -333,7 +365,10 @@ fn activity_rail(s: &AppState, t: &ForgeTheme) -> El {
                     if s.dark { tr.theme_light } else { tr.theme_dark },
                     if s.dark { &ICON_SUN } else { &ICON_MOON },
                     false,
-                    |s, _| s.dark = !s.dark,
+                    |s, _| {
+                        s.dark = !s.dark;
+                        s.persist_session_now();
+                    },
                 )),
         )
 }
@@ -346,6 +381,7 @@ fn status_bar(s: &AppState, t: &ForgeTheme) -> El {
         SaveStatus::Dirty => (t.warn, tr.unsaved_changes.to_string()),
         SaveStatus::Saving => (t.tag_text, tr.saving.to_string()),
         SaveStatus::SyncedExternal => (t.accent, tr.external_reload.to_string()),
+        SaveStatus::Info(msg) => (t.accent, msg.clone()),
         SaveStatus::Error(err) => (t.warn, format!("Save error: {err}")),
     };
 
@@ -405,7 +441,10 @@ fn status_bar(s: &AppState, t: &ForgeTheme) -> El {
                                 .font(t.mono(10.5, 600.0))
                                 .color(t.text_muted),
                         )
-                        .on_press(|s: &mut AppState| s.locale = s.locale.toggle()),
+                        .on_press(|s: &mut AppState| {
+                            s.locale = s.locale.toggle();
+                            s.persist_session_now();
+                        }),
                 ),
         )
 }

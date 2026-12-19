@@ -36,11 +36,14 @@ Projetar e construir o **Grimr**, em implementação ***clean-room*** (do zero, 
 ## Decisões de Arquitetura Definidas
 
 - **Nome do projeto e convenções:** **Grimr** (binário `grimr`, diretório de metadados/cache/plugins dentro do Vault em `.grimr/`).
+- **Identidade visual e idioma:** tema **Forge Mono** (alta densidade estilo IDE, rail lateral estreito, acento esmeralda `#34D399`/`#059669`, modos Escuro e Claro) com **i18n nativo EN + PT-BR**.
+- **Leveza e mídia (Ponytail `full` em `AGENTS.md`):** `rune` configurado com `default-features = false` (cortando `audio-decode`, `ogg-audio`, `web-video`, `hunspell`) e suporte nativo a **JPEG XL (`.jxl`)** via `rune-image/jxl` (`jxl-oxide`), além de `png`/`jpeg`/`webp`/`svg`.
 - **Separação Core vs. Plugins:**
-  - **Core nativo em Rust (`vault-core`, `vault-index`):** parser Markdown/YAML, *file watcher*, cache/índice SQLite FTS5, busca, grafo de links e persistência atômica.
+  - **Core nativo em Rust (`vault-core`, `vault-index`):** parser Markdown/YAML, *file watcher*, cache/índice SQLite FTS5 (`rusqlite` `bundled`), busca, grafo de links e persistência atômica.
   - **Plugins em `rune-psychoscript` (`plugin-api`, `plugin-host`):** UI customizada declarativa, comandos, eventos de nota, automações e integrações consumindo exclusivamente as APIs expostas pelo core (com a *trait* `PluginRuntime` desacoplada caso se deseje adicionar WASM no futuro).
-- **Estratégia do Editor:** iniciar na **Fase 1** com **Modo Fonte + Preview / Split View** (aproveitando `rune-edit` + `rune-kit::Markdown` + `mermaid` para entregar o MVP rapidamente) e evoluir para **Live Preview híbrido** na **Fase 3**.
+- **Estratégia do Editor:** iniciado na **Fase 1** com **Modo Fonte + Preview / Split View** (`rune_kit::CodeEditor` + `rune_kit::Markdown` + `mermaid`) e evoluindo para **Live Preview híbrido** na **Fase 3B**.
 - **Alvo inicial de plataforma:** Windows Desktop primeiro (DX12/Vulkan via `wgpu`), mantendo o código 100% portátil para macOS e Linux.
+- **Fluxo Git:** branches por fase/feature e *Conventional Commits* atômicos em inglês conforme [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
@@ -385,56 +388,71 @@ Divisão limpa das telas em submódulos:
 
 ---
 
-## Roadmap Faseado de Implementação
+## Roadmap Faseado de Implementação (Otimizado)
 
-Cada fase termina com um software compilando, testável e utilizável.
+Cada fase termina com um software compilando, testável (`cargo test --workspace`) e verificável via snapshots *headless* do Rune. A ordem abaixo prioriza **uso diário real** e **reaproveitamento de infraestrutura** (evitando retrabalho entre fases).
 
-### Fase 0 — Bootstrap do Ambiente e Prova de Compilação do Rune
-- Verificar toolchain Rust (`rustc`, `cargo`) e MSVC no Windows.
-- Inspecionar o repositório `anomalyco/rune` mais recente (ou instalar `rune-cli` e rodar `rune new`) para obter o `rev` atual e o bloco `[patch.crates-io]`.
-- Criar o Cargo Workspace do **Grimr** com as 5 crates vazias e uma janela "Hello Grimr" no `grimr-app`.
-- **Critério de pronto:** `cargo build` passa, janela abre renderizando na GPU e `--snap` / `--tree` em modo *headless* gera PNG válido.
+### Fase 0 — Bootstrap do Ambiente e Prova de Compilação do Rune ✅ Concluída
+- [x] Toolchain Rust + MSVC validada no Windows.
+- [x] Cargo Workspace com 5 crates criado e `anomalyco/rune` pinado (`620abe04`) com `[patch.crates-io]` e `[profile.dev]` otimizado.
+- [x] Snapshot *headless* DX12/wgpu validado + `tests/fixtures/sample-vault` completo.
 
-### Fase 1 — MVP Editor de Vault (Uso Diário Básico)
-- Implementar leitura de pasta local e árvore de arquivos em `vault-core` + `views/file_tree.rs`.
-- Abrir, editar e salvar arquivos `.md` usando `rune-edit::TextEdit` com *debounce* e salvamento atômico (escrever em arquivo temporário + rename para nunca corromper notas).
-- Alternar entre modos **Fonte**, **Preview** (via `rune-kit::Markdown` + `mermaid`) e **Split View**.
-- Suporte a múltiplas abas e temas claro/escuro usando os tokens de design do `rune-kit`.
-- **Critério de pronto:** você consegue abrir um Vault real do Obsidian, navegar nas pastas, editar notas, visualizar tabelas/blocos de código/Mermaid e salvar sem alterar nada indevido nos arquivos.
+### Fase 1 — MVP Editor de Vault (Forge Mono + i18n) ✅ Concluída
+- [x] `vault-core`: árvore de arquivos, proteção contra *path traversal*, salvamento atômico (arquivo temporário + `sync_all` + rename), parser de YAML/wikilinks/tags/headings/tasks, modelo JSON Canvas 1.0 e *watcher* `notify`.
+- [x] `grimr-app`: shell **Forge Mono** (Claro/Escuro), **i18n EN + PT-BR**, múltiplas abas, `CodeEditor` com números de linha e destaque de `[[wikilinks]]`, modos **Fonte / Split / Preview** com tabelas GFM, Mermaid nativo na GPU e checkboxes clicáveis, inspetor direito (Sumário / Propriedades / Backlinks).
 
-### Fase 2 — O "Coração" do Obsidian (Índice, Links, Busca e Backlinks)
-- Implementar o parser completo de YAML *frontmatter*, `[[wikilinks]]`, `![[embeds]]`, `#tags`, *headings* e *tasks* em `vault-core`.
-- Implementar `vault-index` (SQLite + FTS5 + indexação paralela com `rayon` + *watcher* incremental via `notify`).
-- Adicionar na UI:
-  - **Quick Switcher (`Ctrl+O`)** com busca *fuzzy* instantânea;
-  - **Command Palette (`Ctrl+P`)**;
-  - **Busca Global (`Ctrl+Shift+F`)** com *snippets*;
-  - **Painel direito** com *Backlinks*, *Links de saída* e *Outline* (sumário da nota);
-  - Clique em `[[wikilink]]` para navegar (ou criar nota se ainda não existir).
-- **Critério de pronto:** abrir um Vault de 5.000+ notas com indexação em menos de 1 segundo e busca instantânea enquanto digita.
+### Fase 2 — O "Coração" do Obsidian + Build Enxuto + Grafo Base ✅ Concluída
+- [x] Corte de features ociosas do `rune` (`default-features = false`) + habilitação nativa de **JPEG XL (`jxl`)** — binário *release* medido em **35,81 MB**.
+- [x] `vault-index`: SQLite FTS5 (`rusqlite` `bundled`), indexação paralela com `rayon`, resolução de `[[wikilinks]]` compatível com Obsidian, sincronização incremental via `notify` e snapshot de grafo em memória (sem `petgraph`/`tokio`).
+- [x] Benchmark sintético de **10.000 notas / 40.000 links** validado: `rebuild_full = 1.07s`, `incremental_apply = 17.18ms`, `search_full_text = 324µs`, `graph_snapshot = 54.16ms`.
+- [x] Overlays Forge Mono fora da UI thread: **Quick Switcher (`Ctrl+O`)**, **Command Palette (`Ctrl+P`)**, **Busca Global (`Ctrl+Shift+F`)** com *snippets* e criação de notas ao clicar em `[[wikilink]]` inexistente.
+- [x] **Graph View "Constelação Forge" (v1)** adiantado da Fase 3: física *force-directed* própria em Rust com *auto-sleep*, `rune::canvas_with` (fundo pontilhado, nós reais escalados por grau, nós fantasmas tracejados, hover `#34D399`, drag/pan/zoom/duplo-clique e modo foco `Ctrl+G`).
 
-### Fase 3 — Recursos Avançados na GPU (Live Preview, Callouts, Graph View e Canvas)
-- **Graph View nativo na GPU:** algoritmo *force-directed* (Barnes-Hut ou Verlet simplificado), *pan/zoom* suave a 60–120 fps, filtro por tag/pasta e destaque de vizinhos ao passar o mouse.
-- **Callouts (`> [!note]`, `> [!warning]`, etc.):** componente estilizado no renderizador Markdown.
-- **Live Preview híbrido:** esconder sintaxe Markdown fora da linha ativa do cursor e revelar ao posicionar o cursor na linha (usando spans/atributos do `rune-edit`).
-- **JSON Canvas (`.canvas`):** visualizador e editor básico compatível com arquivos `.canvas` do Obsidian.
-- **Critério de pronto:** Graph View fluido com 2.000+ nós e leitura/escrita fiel de arquivos `.canvas`.
+---
+
+### Marco de Consolidação (Antes da Fase 3A) ✅ Concluído
+- [x] Revisar/limpar os 3 avisos de `dead_code` em `crates/grimr-app/src/graph.rs` e fazer merge da `feat/phase-2-constelacao-forge` na `main` (mantendo `main` verde).
+
+### Fase 3A — Experiência de Uso Diário (Daily-Driver Essentials) ✅ Concluída
+> *Por que vem primeiro:* transforma o Grimr em substituto diário real do Obsidian reaproveitando imediatamente o `vault-index` já pronto, antes de adicionar complexidade de plugins ou motores 2D extras.
+
+- [x] **Persistência de sessão (`.grimr/state.json` + config global do último Vault):**
+   - Lembrar último Vault aberto, abas abertas, aba ativa, modo do editor (`Source`/`LivePreview`/`Split`/`Reading`), tema (Escuro/Claro), idioma (`EN`/`PT-BR`) e estado/largura das barras laterais.
+- [x] **CRUD de arquivos na árvore + Rename inteligente:**
+   - Criar nota, criar pasta, deletar com confirmação e renomear nota direto pela árvore/atalho `F2`.
+   - **Link-update automático no rename:** reescrever `[[wikilinks]]` afetados usando escrita atômica (`vault-core`), preservando `#subpath`, `|alias` e ignorando trechos de código.
+- [x] **Navegação e ergonomia do workspace:**
+   - **Outline clicável:** clicar em um heading no inspetor posiciona o cursor no trecho correspondente.
+   - **Painéis redimensionáveis:** divisores arrastáveis para ajustar largura das sidebars esquerda/direita e proporção do Split View.
+- [x] **Autocomplete inline de `[[wikilinks]]` e `#tags`:**
+   - Barra leve ancorada ao editor ao digitar `[[` ou `#` (clique ou `Tab`), sem bloquear a UI thread.
+- [x] **Callouts estilizados + Mídia real (`.jxl`/anexos) + Transclusão `![[Nota#Seção]]`:**
+   - Renderização de `> [!note]`, `> [!tip]`, `> [!warning]`, `> [!danger]` e cards `[EMBED]` via `Markdown::quote_frame` no estilo Forge Mono.
+   - Resolução segura de imagens (`.jxl`, `.png`, `.webp`, `.svg`) via `ImageCache::file` e transclusão real de `![[Nota#Seção]]`.
+- **Critério de pronto (Fase 3A):** validado com testes automatizados (`vault-core`, `grimr-app` headless) e snapshot GPU `phase3a_split.png`.
+
+### Fase 3B — Recursos Avançados na GPU (Live Preview, Canvas 2D e Grafo 2k+) ✅ Concluída
+> *Por que vem depois da 3A:* reaproveita a infraestrutura de câmera/canvas do Constelação Forge e do parser/transclusão da 3A.
+
+- [x] **Live Preview híbrido (`Ctrl+4`):** esconder sintaxe Markdown fora da linha ativa do cursor (`# `, `**`, `*`, `` ` ``, `[[`/`]]`, `target|`) e revelar a sintaxe crua ao entrar na linha (`crates/grimr-app/src/live_preview.rs`).
+- [x] **JSON Canvas (`.canvas`) 2D na GPU:** quadro interativo em `rune::canvas_with` com grade pontilhada, auto-fit de câmera, pan/zoom, grupos, arestas com setas e rótulos, cartões arrastáveis com salvamento atômico fiel à spec JSON Canvas 1.0, `+ Card` e duplo clique em nós `File` (`crates/grimr-app/src/views/canvas.rs`).
+- [x] **Escala do Graph View para 2.000+ nós + filtro por `#tag`/pasta:** repulsão `O(N²)` substituída por **Barnes-Hut (quadtree em arena plana em Rust puro)** acima de 64 nós + suporte a `#tag` e `path:<pasta>` na busca flutuante (`crates/grimr-app/src/graph.rs`, `views/graph.rs`).
+- **Critério de pronto (Fase 3B):** validado com teste Barnes-Hut 2.000 nós, teste headless Live Preview + Canvas 2D e snapshots GPU `phase3b_live_preview.png` e `phase3b_canvas_2d.png`.
 
 ### Fase 4 — Sistema de Plugins e Recriação dos Essenciais
-- Finalizar `plugin-api` e `plugin-host` com isolamento em *thread* separada, sistema de permissões e telemetria de tempo de execução.
-- Conectar `views/plugin_renderer.rs` para renderizar `PluginUiNode` em *Sidebar*, *StatusBar*, *Modal* e *CodeBlock*.
-- Integrar runtime *sandboxed* (`rune-psychoscript` JS com `--plugin-hot`, preparando interface para WASM).
-- Recriar **4 plugins de referência** para validar toda a API na prática:
+- [ ] Finalizar `plugin-api` (`plugin.toml`, permissões, eventos `VaultLoaded`/`NoteOpened`/`NoteSaved`/`RenderCodeBlock`, `PluginUiNode`) e `plugin-host` (`rune-psychoscript` em *thread* isolada com *timeout* de 50 ms e telemetria por plugin).
+- [ ] Conectar `views/plugin_renderer.rs` para traduzir `PluginUiNode` em elementos nativos do Rune (`Sidebar`, `StatusBar`, `Modal`, `CodeBlock`).
+- [ ] Implementar **4 plugins de referência** validando toda a API:
   1. **Daily Notes** (comandos + criação por template de data);
   2. **Templates** (inserção de variáveis dinâmicas no editor);
-  3. **Query / Mini-Dataview** (bloco ```` ```query ```` consultando o SQLite de *frontmatter* e renderizando `PluginUiNode::Table`);
+  3. **Query / Mini-Dataview** (bloco ```` ```query ```` consultando o SQLite de *frontmatter* já existente e renderizando `PluginUiNode::Table`);
   4. **Tasks** (painel lateral + bloco agregando checkboxes `- [ ]` de todo o Vault com clique para marcar concluído).
-- **Critério de pronto:** instalar/desabilitar/recarregar um plugin sem reiniciar o app, sem travar a UI e sem alterar o código do `grimr-app`.
+- **Critério de pronto (Fase 4):** instalar/desabilitar/recarregar um plugin sem reiniciar o app, sem travar a UI e sem alterar código do `grimr-app`.
 
-### Fase 5 — Benchmarks, Estabilidade e Empacotamento
-- Gerador de Vault sintético (10.000 notas, 50.000 links) para testes de carga automatizados.
-- Otimização de memória, virtualização de listas longas e tratamento de anexos/imagens grandes.
-- Empacotamento de binário *release* (`.exe` / instalador no Windows, `.app` no macOS, AppImage no Linux).
+### Fase 5 — Escala Extrema, Estabilidade e Empacotamento
+- [ ] **Virtualização da árvore de arquivos:** migrar `views/file_tree.rs` para `rune_kit::FileTree` / `virtual_rows` (suportar 10k–50k notas com ~0,4 ms/frame).
+- [ ] **Otimização de binário e memória:** configurar perfil `[profile.release]` enxuto (`lto = "thin"`, `strip = true`, `codegen-units = 1`, meta < 25 MB no `.exe`) + validação de RAM < 80 MB em Vault de 1.000 notas e estresse em 10.000 notas.
+- [ ] **Distribuição:** ícone nativo do aplicativo e empacotamento *release* (`.exe` / instalador no Windows, `.app` no macOS, AppImage no Linux).
 
 ---
 
@@ -470,9 +488,12 @@ Cada fase termina com um software compilando, testável e utilizável.
 
 ---
 
-## Como Usar Este Plano na Nova Conversa
+## Sequência Otimizada de Branches (Próximas Entregas)
 
-Quando você abrir o novo projeto e iniciar uma nova conversa, basta:
-1. Copiar este arquivo para a raiz do novo repositório como `ARCHITECTURE_PLAN.md` (ou referenciar diretamente o caminho dele).
-2. Começar a nova conversa com algo como:
-   > *"Leia o `ARCHITECTURE_PLAN.md` do projeto **Grimr** e vamos iniciar a **Fase 0** (verificar o ambiente Rust/MSVC, puxar o `rev` e os patches atuais do `anomalyco/rune` e subir o workspace compilando com o primeiro teste headless)."*
+| Ordem | Branch sugerida | Escopo principal |
+| :--- | :--- | :--- |
+| 0 | `main` (merge de `feat/phase-2-constelacao-forge`) | Consolidar Fases 0–2 + Constelação Forge v1 + limpar 3 warnings |
+| 1 | `feat/phase-3a-daily-driver` | Sessão persistente, CRUD/rename com link-update, Outline clicável, painéis redimensionáveis, autocomplete `[[`/`#`, Callouts, imagens `.jxl` e transclusão |
+| 2 | `feat/phase-3b-gpu-advanced` | Live Preview híbrido, JSON Canvas 2D na GPU, Graph View Barnes-Hut (2k+ nós) + filtro por `#tag`/pasta |
+| 3 | `feat/phase-4-plugins` | `plugin-api`, `plugin-host` (`rune-psychoscript` + timeout 50 ms), `plugin_renderer` e 4 plugins de referência |
+| 4 | `feat/phase-5-scale-packaging` | `FileTree` virtualizado, perfil *release* enxuto (`lto`/`strip`), benchmarks de RAM/10k notas e empacotamento |

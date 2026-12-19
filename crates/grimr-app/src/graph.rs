@@ -18,6 +18,9 @@ const MAX_SPEED: f32 = 480.0;
 const SLEEP_SPEED_THRESHOLD: f32 = 2.0;
 const SLEEP_DISP_THRESHOLD: f32 = 0.12;
 const SETTLE_FRAMES: u32 = 12;
+const BARNES_HUT_THRESHOLD: usize = 64;
+const BARNES_HUT_THETA: f32 = 0.75;
+const MAX_QUAD_DEPTH: u8 = 16;
 
 pub const ZOOM_MIN: f32 = 0.20;
 pub const ZOOM_MAX: f32 = 4.00;
@@ -263,17 +266,6 @@ impl GraphSimulation {
         }
     }
 
-    pub fn reset_layout(&mut self) {
-        for (i, n) in self.nodes.iter_mut().enumerate() {
-            n.pos = spiral_pos(i);
-            n.vel = [0.0, 0.0];
-            n.pinned = false;
-        }
-        if !self.nodes.is_empty() {
-            self.wake();
-        }
-    }
-
     /// Advances physics by `dt` seconds. Returns `true` if any node moved or is active.
     pub fn step(&mut self, dt: f32, filter: &GraphFilter) -> bool {
         if self.sleeping || self.nodes.is_empty() {
@@ -296,33 +288,33 @@ impl GraphSimulation {
 
         let mut forces = vec![[0.0_f32; 2]; n];
 
-        // 1. Coulomb-like node repulsion between active nodes
-        for i in 0..n {
-            if !active[i] {
-                continue;
-            }
-            for j in (i + 1)..n {
-                if !active[j] {
-                    continue;
+        // 1. Coulomb-like node repulsion: exact pairwise for small graphs, Barnes-Hut O(N log N) for 64+ nodes
+        let active_indices: Vec<usize> = (0..n).filter(|&i| active[i]).collect();
+        if active_indices.len() < BARNES_HUT_THRESHOLD {
+            for a_pos in 0..active_indices.len() {
+                let i = active_indices[a_pos];
+                for &j in &active_indices[(a_pos + 1)..] {
+                    let mut dx = self.nodes[j].pos[0] - self.nodes[i].pos[0];
+                    let mut dy = self.nodes[j].pos[1] - self.nodes[i].pos[1];
+                    let mut dist_sq = dx * dx + dy * dy;
+                    if dist_sq < 1e-4 {
+                        let angle = ((i + j) as f32) * GOLDEN_ANGLE;
+                        dx = angle.cos() * 0.5;
+                        dy = angle.sin() * 0.5;
+                        dist_sq = 0.25;
+                    }
+                    let dist = dist_sq.sqrt();
+                    let mag = K_REPULSION / (dist_sq + SOFTENING);
+                    let fx = mag * (dx / dist);
+                    let fy = mag * (dy / dist);
+                    forces[i][0] -= fx;
+                    forces[i][1] -= fy;
+                    forces[j][0] += fx;
+                    forces[j][1] += fy;
                 }
-                let mut dx = self.nodes[j].pos[0] - self.nodes[i].pos[0];
-                let mut dy = self.nodes[j].pos[1] - self.nodes[i].pos[1];
-                let mut dist_sq = dx * dx + dy * dy;
-                if dist_sq < 1e-4 {
-                    let angle = ((i + j) as f32) * GOLDEN_ANGLE;
-                    dx = angle.cos() * 0.5;
-                    dy = angle.sin() * 0.5;
-                    dist_sq = 0.25;
-                }
-                let dist = dist_sq.sqrt();
-                let mag = K_REPULSION / (dist_sq + SOFTENING);
-                let fx = mag * (dx / dist);
-                let fy = mag * (dy / dist);
-                forces[i][0] -= fx;
-                forces[i][1] -= fy;
-                forces[j][0] += fx;
-                forces[j][1] += fy;
             }
+        } else {
+            apply_barnes_hut_repulsion(&self.nodes, &active_indices, &mut forces);
         }
 
         // 2. Hooke's law edge springs
@@ -564,6 +556,181 @@ fn hit_circle(center: [f32; 2], radius: f32, pt: [f32; 2]) -> bool {
     dx * dx + dy * dy <= hit_r * hit_r
 }
 
+#[derive(Clone, Copy)]
+struct QuadCell {
+    cx: f32,
+    cy: f32,
+    half: f32,
+    mass: f32,
+    com_x: f32,
+    com_y: f32,
+    body: Option<usize>,
+    children: [u32; 4],
+}
+
+impl QuadCell {
+    fn new(cx: f32, cy: f32, half: f32) -> Self {
+        Self {
+            cx,
+            cy,
+            half,
+            mass: 0.0,
+            com_x: 0.0,
+            com_y: 0.0,
+            body: None,
+            children: [0; 4],
+        }
+    }
+
+    fn is_leaf(&self) -> bool {
+        self.children == [0; 4]
+    }
+}
+
+fn apply_barnes_hut_repulsion(nodes: &[SimNode], active: &[usize], forces: &mut [[f32; 2]]) {
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &i in active {
+        let p = nodes[i].pos;
+        min_x = min_x.min(p[0]);
+        max_x = max_x.max(p[0]);
+        min_y = min_y.min(p[1]);
+        max_y = max_y.max(p[1]);
+    }
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+    let half = ((max_x - min_x).max(max_y - min_y) * 0.5 + 4.0).max(16.0);
+
+    let mut arena = Vec::with_capacity(active.len() * 2);
+    arena.push(QuadCell::new(cx, cy, half));
+
+    for &idx in active {
+        bh_insert(&mut arena, 0, idx, nodes[idx].pos, 0, nodes);
+    }
+
+    for cell in &mut arena {
+        if cell.mass > 0.0 {
+            cell.com_x /= cell.mass;
+            cell.com_y /= cell.mass;
+        }
+    }
+
+    let theta_sq = BARNES_HUT_THETA * BARNES_HUT_THETA;
+    let mut stack: Vec<usize> = Vec::with_capacity(64);
+    for &idx in active {
+        let pos = nodes[idx].pos;
+        let mut fx = 0.0_f32;
+        let mut fy = 0.0_f32;
+        stack.clear();
+        stack.push(0);
+
+        while let Some(cell_idx) = stack.pop() {
+            let cell = arena[cell_idx];
+            if cell.mass == 0.0 || cell.body == Some(idx) {
+                continue;
+            }
+            let dx = cell.com_x - pos[0];
+            let dy = cell.com_y - pos[1];
+            let dist_sq = dx * dx + dy * dy;
+            let width = cell.half * 2.0;
+
+            if cell.is_leaf() || (width * width) < theta_sq * dist_sq {
+                if dist_sq < 1e-4 {
+                    let angle = (idx as f32) * GOLDEN_ANGLE;
+                    let mag = K_REPULSION * cell.mass / (0.25 + SOFTENING);
+                    fx -= mag * angle.cos();
+                    fy -= mag * angle.sin();
+                } else {
+                    let dist = dist_sq.sqrt();
+                    let mag = K_REPULSION * cell.mass / (dist_sq + SOFTENING);
+                    fx -= mag * (dx / dist);
+                    fy -= mag * (dy / dist);
+                }
+            } else {
+                for &child in &cell.children {
+                    if child != 0 {
+                        stack.push(child as usize);
+                    }
+                }
+            }
+        }
+
+        forces[idx][0] += fx;
+        forces[idx][1] += fy;
+    }
+}
+
+fn quadrant(cell: &QuadCell, pos: [f32; 2]) -> usize {
+    let east = usize::from(pos[0] >= cell.cx);
+    let south = usize::from(pos[1] >= cell.cy);
+    (south << 1) | east
+}
+
+fn bh_insert(
+    arena: &mut Vec<QuadCell>,
+    cell_idx: usize,
+    body_idx: usize,
+    pos: [f32; 2],
+    depth: u8,
+    nodes: &[SimNode],
+) {
+    arena[cell_idx].mass += 1.0;
+    arena[cell_idx].com_x += pos[0];
+    arena[cell_idx].com_y += pos[1];
+
+    if depth >= MAX_QUAD_DEPTH {
+        return;
+    }
+
+    if arena[cell_idx].is_leaf() {
+        match arena[cell_idx].body {
+            None => {
+                arena[cell_idx].body = Some(body_idx);
+            }
+            Some(existing) => {
+                arena[cell_idx].body = None;
+                let existing_pos = nodes[existing].pos;
+                let q1 = quadrant(&arena[cell_idx], existing_pos);
+                let c1 = ensure_child(arena, cell_idx, q1);
+                bh_insert(arena, c1, existing, existing_pos, depth + 1, nodes);
+
+                let q2 = quadrant(&arena[cell_idx], pos);
+                let c2 = ensure_child(arena, cell_idx, q2);
+                bh_insert(arena, c2, body_idx, pos, depth + 1, nodes);
+            }
+        }
+    } else {
+        let q = quadrant(&arena[cell_idx], pos);
+        let child = ensure_child(arena, cell_idx, q);
+        bh_insert(arena, child, body_idx, pos, depth + 1, nodes);
+    }
+}
+
+fn ensure_child(arena: &mut Vec<QuadCell>, parent_idx: usize, q: usize) -> usize {
+    let existing = arena[parent_idx].children[q];
+    if existing != 0 {
+        return existing as usize;
+    }
+    let parent = arena[parent_idx];
+    let half = parent.half * 0.5;
+    let cx = if q & 1 == 1 {
+        parent.cx + half
+    } else {
+        parent.cx - half
+    };
+    let cy = if q & 2 == 2 {
+        parent.cy + half
+    } else {
+        parent.cy - half
+    };
+    let new_idx = arena.len();
+    arena.push(QuadCell::new(cx, cy, half));
+    arena[parent_idx].children[q] = new_idx as u32;
+    new_idx
+}
+
 #[cfg(test)]
 mod tests {
     use vault_index::{GraphEdge, GraphNode};
@@ -712,5 +879,48 @@ mod tests {
         let world_after = cam.screen_to_world(cursor);
         assert!((world_before[0] - world_after[0]).abs() < 1e-3);
         assert!((world_before[1] - world_after[1]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn barnes_hut_handles_2000_nodes_fast_and_stays_finite() {
+        let mut nodes = Vec::with_capacity(2000);
+        let mut edges = Vec::with_capacity(2000);
+        for i in 0..2000 {
+            nodes.push(GraphNode {
+                key: format!("n:{i}.md"),
+                note_id: Some(NoteId(format!("folder_{}/note_{i}.md", i % 10))),
+                label: format!("Note {i}"),
+                create_target: format!("Note {i}"),
+                is_ghost: false,
+                degree: 2,
+                tags: vec![format!("tag{}", i % 5)],
+            });
+            edges.push(GraphEdge {
+                source: i,
+                target: (i + 1) % 2000,
+            });
+        }
+        let snap = GraphSnapshot { nodes, edges };
+        let mut g = GraphViewState::default();
+        g.sync_snapshot(&snap);
+        let filter = g.filter();
+
+        let p0_before = g.sim.nodes[0].pos;
+        let t0 = std::time::Instant::now();
+        assert!(g.sim.step(1.0 / 60.0, &filter));
+        let elapsed = t0.elapsed();
+        assert_ne!(g.sim.nodes[0].pos, p0_before);
+        assert!(
+            g.sim
+                .nodes
+                .iter()
+                .all(|n| n.pos[0].is_finite() && n.pos[1].is_finite()),
+            "Barnes-Hut step must keep all 2,000 positions finite"
+        );
+        assert!(
+            elapsed.as_millis() < 250,
+            "Barnes-Hut 2,000-node step took too long: {:?}",
+            elapsed
+        );
     }
 }

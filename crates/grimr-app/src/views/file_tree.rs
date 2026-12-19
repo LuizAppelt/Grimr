@@ -84,20 +84,56 @@ pub fn file_tree_sidebar(s: &AppState, t: &ForgeTheme) -> El {
         }
     }
 
+    let action_btn = |key: &'static str,
+                      label: &'static str,
+                      glyph: &'static str,
+                      on_press: fn(&mut AppState)| {
+        el().key(key)
+            .role("button")
+            .label(label)
+            .px(5.0)
+            .py(2.0)
+            .radius(3.0)
+            .cursor(Cursor::Pointer)
+            .fill(t.surface)
+            .hover_fill(t.surface_hover)
+            .child(text(glyph).font(t.mono(10.0, 600.0)).color(t.text_muted))
+            .on_press(on_press)
+    };
+
+    let files_bar = row()
+        .w_full()
+        .px(10.0)
+        .py(4.0)
+        .center_y()
+        .justify_between()
+        .child(text(tr.files).font(t.mono(10.0, 600.0)).color(t.text_faint))
+        .child(
+            row()
+                .gap(4.0)
+                .child(action_btn("tree-new-note", tr.new_note, "+", |s| {
+                    s.create_new_note()
+                }))
+                .child(action_btn("tree-new-folder", tr.new_folder_title, "+/", |s| {
+                    s.open_new_folder()
+                }))
+                .child(action_btn("tree-rename-note", tr.rename_title, "F2", |s| {
+                    s.open_rename_note()
+                }))
+                .child(action_btn("tree-delete-note", tr.delete_title, "×", |s| {
+                    s.open_delete_note()
+                })),
+        );
+
     col()
         .key("left-sidebar")
-        .w(232.0)
+        .w(s.left_sidebar_width)
         .h_full()
         .fill(t.sidebar_bg)
         .child(header)
         .child(el().w_full().h(1.0).fill(t.border))
         .child(filter_box)
-        .child(
-            el()
-                .w_full()
-                .px(10.0).py(4.0)
-                .child(text(tr.files).font(t.mono(10.0, 600.0)).color(t.text_faint)),
-        )
+        .child(files_bar)
         .child(
             col()
                 .key("file-tree-scroll")
