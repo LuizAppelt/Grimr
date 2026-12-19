@@ -2,6 +2,7 @@
 
 mod graph;
 mod i18n;
+mod session;
 mod state;
 mod theme;
 mod views;
@@ -34,6 +35,10 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
     if ev.is_command('g') {
         s.toggle_graph_view();
+        return true;
+    }
+    if matches!(ev.key, rune::Key::Function(2)) && !s.tabs.is_empty() {
+        s.open_rename_note();
         return true;
     }
     if ev.key == Key::Escape && s.graph_view_open && s.overlay == ActiveOverlay::None {
@@ -448,5 +453,62 @@ mod ui_tests {
         assert!(rt.state.open_graph_node(idx));
         assert!(!rt.state.graph_view_open);
         assert_eq!(rt.state.active_tab().unwrap().id.as_str(), "Welcome.md");
+    }
+
+    #[test]
+    fn headless_phase3a_outline_jump_autocomplete_and_smart_rename() {
+        let dir = std::env::temp_dir().join(format!(
+            "grimr-phase3a-ui-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Alpha.md"),
+            "---\ntitle: Alpha\ntags: [rust]\n---\n\n# Intro\nHello\n\n## Details\nSee [[Beta]]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("Beta.md"), "# Beta\nContent\n").unwrap();
+
+        let mut s = AppState::init_from_args();
+        s.open_vault(&dir);
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(s, views::shell::view, (1320.0, 820.0), env);
+        rt.frame(0.0);
+
+        // 1. Click second heading in Outline -> jumps caret directly to `## Details`
+        let target_offset = rt.state.active_tab().unwrap().parsed.headings[1].byte_offset;
+        click_key(&mut rt, "heading-1");
+        assert_eq!(rt.state.active_tab().unwrap().editor.focus, target_offset);
+
+        // 2. Inline `[[` autocomplete detects match and inserts `[[Beta]]` on click
+        {
+            let tab = &mut rt.state.tabs[rt.state.active_tab];
+            tab.editor.text.push_str("\nRef [[B");
+            let end = tab.editor.text.len();
+            tab.editor.set_caret(end);
+        }
+        // Send real 'e' keystroke to focused editor so Rune commits the updated view
+        rt.key(KeyEvent::from(Key::Text("e".into())));
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "ac-item-0");
+        assert!(rt.state.active_tab().unwrap().editor.text.contains("Ref [[Beta]]"));
+
+        // 3. Smart rename Beta.md -> Gamma.md updates Alpha.md wikilinks atomically
+        rt.state.open_note(&vault_core::NoteId("Beta.md".into()));
+        rt.state.open_rename_note();
+        rt.state.overlay_query = rune::TextEdit::new("Gamma.md");
+        rt.state.submit_rename_note();
+        assert!(dir.join("Gamma.md").is_file());
+        assert!(!dir.join("Beta.md").is_file());
+        let alpha_disk = std::fs::read_to_string(dir.join("Alpha.md")).unwrap();
+        assert!(alpha_disk.contains("[[Gamma]]"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

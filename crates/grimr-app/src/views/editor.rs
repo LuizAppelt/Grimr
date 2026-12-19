@@ -1,9 +1,16 @@
-use rune::{Cursor, El, ScrollSpec, Tx, col, el, row, text};
+use std::path::PathBuf;
+
+use rune::color::hex;
+use rune::{
+    Color, Cursor, Drag, DragOutcome, El, Key, ScrollSpec, Tx, col, el, row, text,
+};
 use rune_kit::{CodeEditor, Markdown};
-use vault_core::{CanvasDocument, CanvasNode};
+use vault_core::{CanvasDocument, CanvasNode, NoteId};
 
 use crate::i18n::strings;
-use crate::state::{AppState, EditorMode, TabState, editor_extra_spans, prepare_preview_markdown};
+use crate::state::{
+    AppState, EditorMode, TabState, editor_extra_spans, prepare_preview_markdown_with_vault,
+};
 use crate::theme::ForgeTheme;
 
 pub fn center_workspace(s: &AppState, t: &ForgeTheme) -> El {
@@ -89,17 +96,40 @@ pub fn center_workspace(s: &AppState, t: &ForgeTheme) -> El {
         );
 
     let panes = match s.editor_mode {
-        EditorMode::Source => source_pane(tab, s.active_tab, t, tr.editor_placeholder),
-        EditorMode::Reading => preview_pane(tab, s, t),
-        EditorMode::Split => row()
-            .key("split-panes")
-            .grow(1.0)
-            .min_h(0.0)
-            .min_w(0.0)
-            .w_full()
-            .child(source_pane(tab, s.active_tab, t, tr.editor_placeholder))
-            .child(el().w(1.0).h_full().fill(t.border))
-            .child(preview_pane(tab, s, t)),
+        EditorMode::Source => source_pane(s, tab, s.active_tab, 1.0, t, tr.editor_placeholder),
+        EditorMode::Reading => preview_pane(tab, s, 1.0, t),
+        EditorMode::Split => {
+            let split_handle = el()
+                .key("resize-split-divider")
+                .w(4.0)
+                .h_full()
+                .cursor(Cursor::ResizeColumn)
+                .fill(t.border)
+                .hover_fill(t.accent.alpha(0.65))
+                .on_drag(|s: &mut AppState, drag: &mut Drag, _| {
+                    // Normalize horizontal drag delta across a typical 900px split width
+                    s.split_ratio = (s.split_ratio + drag.dx / 900.0).clamp(0.20, 0.80);
+                })
+                .on_drag_end(|s: &mut AppState, _outcome: DragOutcome, _| {
+                    s.persist_session_now();
+                });
+            row()
+                .key("split-panes")
+                .grow(1.0)
+                .min_h(0.0)
+                .min_w(0.0)
+                .w_full()
+                .child(source_pane(
+                    s,
+                    tab,
+                    s.active_tab,
+                    s.split_ratio,
+                    t,
+                    tr.editor_placeholder,
+                ))
+                .child(split_handle)
+                .child(preview_pane(tab, s, 1.0 - s.split_ratio, t))
+        }
     };
 
     col()
@@ -113,9 +143,18 @@ pub fn center_workspace(s: &AppState, t: &ForgeTheme) -> El {
         .child(panes)
 }
 
-fn source_pane(tab: &TabState, tab_idx: usize, t: &ForgeTheme, placeholder: &str) -> El {
+fn source_pane(
+    s: &AppState,
+    tab: &TabState,
+    tab_idx: usize,
+    grow_weight: f32,
+    t: &ForgeTheme,
+    placeholder: &str,
+) -> El {
     let lang = if tab.is_canvas { "json" } else { "markdown" };
     let extra = editor_extra_spans(&tab.parsed, &tab.editor.text, t);
+    let completion = s.active_completion();
+    let tr = strings(s.locale);
 
     let editor = CodeEditor::new(&tab.editor)
         .language(lang)
@@ -133,6 +172,12 @@ fn source_pane(tab: &TabState, tab_idx: usize, t: &ForgeTheme, placeholder: &str
         .selection_color(t.accent.alpha(0.24))
         .on_edit(move |s: &mut AppState| &mut s.tabs[tab_idx].editor)
         .on_change(|s: &mut AppState, tx: &mut Tx| s.mark_active_dirty(tx))
+        .on_key(|s: &mut AppState, ev, tx| {
+            if matches!(ev.key, Key::Tab) && s.active_completion().is_some() {
+                return s.apply_completion(0, tx);
+            }
+            false
+        })
         .on_input_press(move |s: &mut AppState, p, _| {
             if !p.mods().cmd {
                 return false;
@@ -159,24 +204,83 @@ fn source_pane(tab: &TabState, tab_idx: usize, t: &ForgeTheme, placeholder: &str
         .min_h(0.0)
         .w_full();
 
-    col()
+    let mut pane = col()
         .key("source-pane")
-        .grow(1.0)
+        .grow(grow_weight)
         .min_w(0.0)
         .min_h(0.0)
         .h_full()
         .fill(t.editor_bg)
-        .child(editor)
+        .child(editor);
+
+    if let Some((_, items)) = completion {
+        let mut bar = row()
+            .key("inline-autocomplete")
+            .w_full()
+            .px(10.0)
+            .py(6.0)
+            .gaps(5.0, 6.0)
+            .center_y()
+            .flex_wrap()
+            .fill(t.sidebar_bg)
+            .child(
+                text(tr.autocomplete_hint)
+                    .font(t.mono(9.5, 500.0))
+                    .color(t.text_faint),
+            );
+        for (idx, item) in items.into_iter().enumerate() {
+            bar = bar.child(
+                el().key(format!("ac-item-{idx}"))
+                    .role("button")
+                    .label(item.label.clone())
+                    .px(7.0)
+                    .py(3.0)
+                    .radius(3.0)
+                    .cursor(Cursor::Pointer)
+                    .fill(if idx == 0 { t.accent_soft } else { t.surface })
+                    .hover_fill(t.surface_hover)
+                    .border(1.0, if idx == 0 { t.accent } else { t.border })
+                    .child(
+                        row()
+                            .gap(5.0)
+                            .center_y()
+                            .child(
+                                text(item.label)
+                                    .font(t.mono(10.5, 600.0))
+                                    .color(if idx == 0 { t.accent } else { t.text }),
+                            )
+                            .child(
+                                text(item.detail)
+                                    .font(t.mono(9.5, 400.0))
+                                    .color(t.text_faint),
+                            ),
+                    )
+                    .on_press_tx(move |s: &mut AppState, tx| {
+                        s.apply_completion(idx, tx);
+                    }),
+            );
+        }
+        pane = pane
+            .child(el().w_full().h(1.0).fill(t.border))
+            .child(bar);
+    }
+
+    pane
 }
 
-fn preview_pane(tab: &TabState, s: &AppState, t: &ForgeTheme) -> El {
+fn preview_pane(tab: &TabState, s: &AppState, grow_weight: f32, t: &ForgeTheme) -> El {
     let tr = strings(s.locale);
 
     if tab.is_canvas {
-        return canvas_preview_pane(tab.canvas.as_ref(), tr, t);
+        return canvas_preview_pane(tab.canvas.as_ref(), grow_weight, tr, t);
     }
 
-    let rendered_md = prepare_preview_markdown(&tab.editor.text);
+    let rendered_md = prepare_preview_markdown_with_vault(
+        &tab.editor.text,
+        s.vault.as_ref(),
+        &s.indexed_note_ids,
+        0,
+    );
     let mut header_bar = row()
         .key("preview-properties-bar")
         .w_full()
@@ -222,9 +326,92 @@ fn preview_pane(tab: &TabState, s: &AppState, t: &ForgeTheme) -> El {
         }
     }
 
+    let images = s.images.clone();
+    let vault_for_images = s.vault.clone();
+    let note_parent_rel = PathBuf::from(tab.id.as_str())
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_default();
+
+    let callout_accent = t.accent;
+    let callout_info = t.tag_text;
+    let callout_warn = t.warn;
+    let callout_danger = hex("#F87171").unwrap_or(t.warn);
+    let callout_border = t.border;
+    let callout_surface = t.surface;
+
     let md_view = Markdown::new(rendered_md)
         .style(t.markdown_style())
         .selectable(true)
+        .images(move |src| {
+            let vault = vault_for_images.as_ref()?;
+            let rel_str = src
+                .strip_prefix("grimr-asset://")
+                .unwrap_or(src)
+                .replace("%20", " ");
+            if rel_str.starts_with("http://") || rel_str.starts_with("https://") {
+                return None;
+            }
+            // Try vault-root relative first, then relative to current note's parent folder
+            let direct = vault.resolve_path(&NoteId(rel_str.clone())).ok();
+            let resolved = direct.filter(|p| p.is_file()).or_else(|| {
+                let joined = note_parent_rel.join(&rel_str);
+                let id = NoteId::from_rel_path(&joined);
+                vault.resolve_path(&id).ok().filter(|p| p.is_file())
+            })?;
+            Some(images.file(resolved, 720.0, 2.0))
+        })
+        .quote_frame(move |inner, qf| {
+            let trimmed = qf.text.trim_start();
+            let semantic: Option<Color> = if trimmed.starts_with("[TIP]")
+                || trimmed.starts_with("[SUCCESS]")
+                || trimmed.starts_with("[CHECK]")
+            {
+                Some(callout_accent)
+            } else if trimmed.starts_with("[NOTE]")
+                || trimmed.starts_with("[INFO]")
+                || trimmed.starts_with("[EMBED]")
+                || trimmed.starts_with("[EXAMPLE]")
+            {
+                Some(callout_info)
+            } else if trimmed.starts_with("[WARNING]")
+                || trimmed.starts_with("[CAUTION]")
+                || trimmed.starts_with("[IMPORTANT]")
+            {
+                Some(callout_warn)
+            } else if trimmed.starts_with("[DANGER]")
+                || trimmed.starts_with("[BUG]")
+                || trimmed.starts_with("[ERROR]")
+                || trimmed.starts_with("[FAILURE]")
+            {
+                Some(callout_danger)
+            } else {
+                None
+            };
+
+            if let Some(stripe) = semantic {
+                row()
+                    .w_full()
+                    .radius(4.0)
+                    .fill(stripe.alpha(0.08))
+                    .border(1.0, stripe.alpha(0.28))
+                    .child(el().w(3.0).h_full().fill(stripe))
+                    .child(
+                        el().grow(1.0)
+                            .min_w(0.0)
+                            .px(10.0)
+                            .py(6.0)
+                            .child(inner),
+                    )
+            } else {
+                row()
+                    .w_full()
+                    .radius(3.0)
+                    .fill(callout_surface.alpha(0.45))
+                    .border(1.0, callout_border)
+                    .child(el().grow(1.0).min_w(0.0).px(8.0).py(4.0).child(inner))
+            }
+        })
         .on_task_tx(|s: &mut AppState, _key, item, checked, tx| {
             s.toggle_preview_task(item, checked, tx);
         })
@@ -248,7 +435,7 @@ fn preview_pane(tab: &TabState, s: &AppState, t: &ForgeTheme) -> El {
 
     let mut pane = col()
         .key("preview-pane")
-        .grow(1.0)
+        .grow(grow_weight)
         .min_w(0.0)
         .min_h(0.0)
         .h_full()
@@ -273,6 +460,7 @@ fn preview_pane(tab: &TabState, s: &AppState, t: &ForgeTheme) -> El {
 
 fn canvas_preview_pane(
     doc: Option<&CanvasDocument>,
+    grow_weight: f32,
     tr: &crate::i18n::Strings,
     t: &ForgeTheme,
 ) -> El {
@@ -359,7 +547,7 @@ fn canvas_preview_pane(
 
     col()
         .key("canvas-preview-pane")
-        .grow(1.0)
+        .grow(grow_weight)
         .min_w(0.0)
         .min_h(0.0)
         .h_full()
