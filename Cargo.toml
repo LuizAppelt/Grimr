@@ -30,6 +30,7 @@ rusqlite = { version = "0.33", features = ["bundled"] }
 # Internal crates
 vault-core = { path = "crates/vault-core" }
 vault-index = { path = "crates/vault-index" }
+plugin-api = { path = "crates/plugin-api" }
 
 # Pinned anomalyco/rune (dev branch commit)
 rune = { git = "https://github.com/anomalyco/rune", rev = "620abe049824fe73d2c428a0ee9f53f847e3d992", default-features = false, features = [
